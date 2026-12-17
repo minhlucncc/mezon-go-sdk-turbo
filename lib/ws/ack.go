@@ -83,15 +83,25 @@ func WithCid(cid uint64, env []byte) []byte {
 // BuildUpdateEnvelope edits a message this bot sent earlier.
 //
 // Live ChannelMessageUpdate: 1 clan_id i64, 2 channel_id i64, 3 message_id
-// i64, 4 content str, 7 mode i32, 8 is_public bool, 9 hide_editted bool.
+// i64, 4 content str, 6 attachments []MessageAttachment, 7 mode i32, 8 is_public bool, 9 hide_editted bool.
 // hide_editted is set: the edit replaces a "working on it" placeholder with
 // the answer it promised, and an "(edited)" badge on that would be noise.
 func BuildUpdateEnvelope(channelID, clanID, messageID string, mode int32, isPublic bool, text string) []byte {
+	return BuildUpdateEnvelopeOpts(channelID, clanID, messageID, mode, isPublic, text, SendOpts{})
+}
+
+// BuildUpdateEnvelopeOpts is BuildUpdateEnvelope with the message's custom
+// emoji and attachments (ChannelMessageUpdate field 6). Ref, Mentions and
+// MentionEveryone are not part of an edit and are ignored.
+func BuildUpdateEnvelopeOpts(channelID, clanID, messageID string, mode int32, isPublic bool, text string, opts SendOpts) []byte {
 	var msg []byte
 	msg = appendVarintField(msg, 1, id(clanID))
 	msg = appendVarintField(msg, 2, id(channelID))
 	msg = appendVarintField(msg, 3, id(messageID))
-	msg = appendStringField(msg, 4, BuildContent(text))
+	msg = appendStringField(msg, 4, BuildContentWith(text, opts.Emojis))
+	for _, a := range opts.Attachments {
+		msg = appendAttachment(msg, 6, a)
+	}
 	msg = appendVarintField(msg, 7, uint64(uint32(mode)))
 	if isPublic {
 		msg = appendVarintField(msg, 8, 1)

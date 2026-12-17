@@ -194,7 +194,12 @@ func (c *Conn) SendTextAck(channelID, clanID string, mode int32, isPublic bool, 
 // UpdateText replaces the content of a message this bot sent, and waits up to
 // timeout for the server to confirm the edit.
 func (c *Conn) UpdateText(channelID, clanID, messageID string, mode int32, isPublic bool, text string, timeout time.Duration) error {
-	_, err := c.request(BuildUpdateEnvelope(channelID, clanID, messageID, mode, isPublic, text), timeout)
+	return c.UpdateTextOpts(channelID, clanID, messageID, mode, isPublic, text, SendOpts{}, timeout)
+}
+
+// UpdateTextOpts is UpdateText with custom emoji and attachments (SendOpts).
+func (c *Conn) UpdateTextOpts(channelID, clanID, messageID string, mode int32, isPublic bool, text string, opts SendOpts, timeout time.Duration) error {
+	_, err := c.request(BuildUpdateEnvelopeOpts(channelID, clanID, messageID, mode, isPublic, text, opts), timeout)
 	return err
 }
 

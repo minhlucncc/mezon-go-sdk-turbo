@@ -59,6 +59,13 @@ type ClanDirectory interface {
 	ListChannels(ctx context.Context, baseURL, sessionToken, clanID string) ([]rest.Channel, error)
 }
 
+// MediaLister lists the custom emoji and stickers a bot can use (rest.Client
+// satisfies it). It backs ClanMedia.
+type MediaLister interface {
+	ListEmojis(ctx context.Context, baseURL, sessionToken string) ([]rest.ClanEmoji, error)
+	ListStickers(ctx context.Context, baseURL, sessionToken string) ([]rest.ClanSticker, error)
+}
+
 // ClanSnapshot is one clan the bot has joined, with its text channels.
 // ChannelsKnown is false when the channel listing failed — Channels is then
 // empty for that reason, not because the clan has none.
@@ -107,6 +114,7 @@ type Engine struct {
 	clans     ClanLister     // nil → dial joins no clans
 	dir       ClanDirectory  // nil → SyncClans unsupported
 	accounts  AccountFetcher // nil → typing carries only names set on BotRef
+	media     MediaLister    // nil → ClanMedia unsupported
 	// privateChannels lists the private channels a bot is known to be in;
 	// every socket joins them on dial (nil → none). See SetPrivateChannels.
 	privateChannels func(keyID string) []ChannelRef
@@ -147,6 +155,9 @@ func New(cfg Config, rdb redis.Cmdable, lister poller.Lister, onMessage func(typ
 	}
 	if af, ok := lister.(AccountFetcher); ok {
 		e.accounts = af
+	}
+	if ml, ok := lister.(MediaLister); ok {
+		e.media = ml
 	}
 	e.poller = poller.New(lister, e.store, e.onPollMessage, cfg.PollRPS, cfg.PollWorkers, cfg.PollPageLimit)
 	e.mgr = tier.New(cfg.Tier, e) // Engine implements tier.Actuator
@@ -289,6 +300,34 @@ func (e *Engine) SyncClans(ctx context.Context, bot types.BotRef) ([]ClanSnapsho
 		}
 	}
 	return out, nil
+}
+
+// ClanMedia lists every custom emoji and sticker the bot can use, across all
+// its clans (each row carries its clan id). Either list may be empty when its
+// call failed; err is set only when both failed.
+func (e *Engine) ClanMedia(ctx context.Context, bot types.BotRef) ([]rest.ClanEmoji, []rest.ClanSticker, error) {
+	if e.media == nil || e.auth == nil {
+		return nil, nil, fmt.Errorf("clan media: no media lister configured")
+	}
+	e.session(bot)
+	e.mu.Lock()
+	s, ok := e.sessions[bot.KeyID]
+	e.mu.Unlock()
+	if !ok || s.apiURL == "" {
+		return nil, nil, fmt.Errorf("clan media: no session for bot %s", bot.BotUserID)
+	}
+	emojis, eerr := e.media.ListEmojis(ctx, s.apiURL, s.token)
+	stickers, serr := e.media.ListStickers(ctx, s.apiURL, s.token)
+	if eerr != nil && serr != nil {
+		return nil, nil, fmt.Errorf("clan media: %v; %v", eerr, serr)
+	}
+	if eerr != nil {
+		log.Printf("list emojis failed (bot=%s): %v", bot.BotUserID, eerr)
+	}
+	if serr != nil {
+		log.Printf("list stickers failed (bot=%s): %v", bot.BotUserID, serr)
+	}
+	return emojis, stickers, nil
 }
 
 // dropSession forgets a bot's cached session (e.g. after a failed dial — the
@@ -571,8 +610,14 @@ func (e *Engine) SendToAck(bot types.BotRef, channelID, clanID string, mode int3
 // UpdateTo replaces the content of a message the bot sent earlier and waits up
 // to timeout for the server to confirm. ws.ErrNoAck means unconfirmed.
 func (e *Engine) UpdateTo(bot types.BotRef, channelID, clanID, messageID string, mode int32, isPublic bool, text string, timeout time.Duration) error {
+	return e.UpdateToOpts(bot, channelID, clanID, messageID, mode, isPublic, text, ws.SendOpts{}, timeout)
+}
+
+// UpdateToOpts is UpdateTo with custom emoji and attachments (ws.SendOpts;
+// a reference or mention is not part of an edit).
+func (e *Engine) UpdateToOpts(bot types.BotRef, channelID, clanID, messageID string, mode int32, isPublic bool, text string, opts ws.SendOpts, timeout time.Duration) error {
 	return e.withConn(bot, func(c *ws.Conn) error {
-		return c.UpdateText(channelID, clanID, messageID, mode, isPublic, text, timeout)
+		return c.UpdateTextOpts(channelID, clanID, messageID, mode, isPublic, text, opts, timeout)
 	})
 }
 

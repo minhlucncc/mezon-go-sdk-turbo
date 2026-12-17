@@ -54,6 +54,12 @@ type SendOpts struct {
 	Ref             *Ref
 	Mentions        []Mention
 	MentionEveryone bool
+	// Attachments ride on the message (ChannelMessageSend field 5): images
+	// that render inline, or one sticker.
+	Attachments []Attachment
+	// Emojis maps EmojiKey(shortname) → clan emoji id; each ":shortname:" in
+	// the text that is one of them is sent as a custom emoji ("ej").
+	Emojis map[string]string
 }
 
 // id encodes a decimal snowflake as the varint the live schema expects.
@@ -87,10 +93,10 @@ func appendMessageField(b []byte, num protowire.Number, msg []byte) []byte {
 // is testable without a socket.
 //
 // Live ChannelMessageSend: 1 clan_id i64, 2 channel_id i64, 3 content str,
-// 4 mentions []MessageMention, 6 references []MessageRef, 7 mode i32,
+// 4 mentions []MessageMention, 5 attachments []MessageAttachment, 6 references []MessageRef, 7 mode i32,
 // 9 mention_everyone bool, 11 is_public bool.
 func BuildSendEnvelope(channelID, clanID string, mode int32, isPublic bool, text string, opts SendOpts) []byte {
-	return BuildSendEnvelopeRaw(channelID, clanID, mode, isPublic, BuildContent(text), opts)
+	return BuildSendEnvelopeRaw(channelID, clanID, mode, isPublic, BuildContentWith(text, opts.Emojis), opts)
 }
 
 // BuildSendEnvelopeRaw is BuildSendEnvelope with a PRE-RENDERED content blob
@@ -107,6 +113,9 @@ func BuildSendEnvelopeRaw(channelID, clanID string, mode int32, isPublic bool, c
 		mm = appendVarintField(mm, 7, uint64(uint32(m.S)))
 		mm = appendVarintField(mm, 8, uint64(uint32(m.E)))
 		msg = appendMessageField(msg, 4, mm)
+	}
+	for _, a := range opts.Attachments {
+		msg = appendAttachment(msg, 5, a)
 	}
 	if opts.Ref != nil {
 		// live MessageRef (python-parity field set): 2 message_ref_id i64,
