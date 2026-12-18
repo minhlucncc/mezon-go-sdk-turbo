@@ -117,12 +117,15 @@ type Engine struct {
 	mgr       *tier.Manager
 	pw        *ws.PingWheel
 	onMessage func(types.BotRef, types.Message)
-	auth      Authenticator  // nil → raw tokens (tests/legacy)
-	clans     ClanLister     // nil → dial joins no clans
-	dir       ClanDirectory  // nil → SyncClans unsupported
-	accounts  AccountFetcher // nil → typing carries only names set on BotRef
-	media     MediaLister    // nil → ClanMedia unsupported
-	uploader  Uploader       // nil → UploadAttachment unsupported
+	// onReaction receives message-reaction events from hot sockets (nil: the
+	// sockets skip them). See SetReactionHandler.
+	onReaction func(types.BotRef, types.Reaction)
+	auth       Authenticator  // nil → raw tokens (tests/legacy)
+	clans      ClanLister     // nil → dial joins no clans
+	dir        ClanDirectory  // nil → SyncClans unsupported
+	accounts   AccountFetcher // nil → typing carries only names set on BotRef
+	media      MediaLister    // nil → ClanMedia unsupported
+	uploader   Uploader       // nil → UploadAttachment unsupported
 	// privateChannels lists the private channels a bot is known to be in;
 	// every socket joins them on dial (nil → none). See SetPrivateChannels.
 	privateChannels func(keyID string) []ChannelRef
@@ -475,6 +478,22 @@ func (e *Engine) deliver(bot types.BotRef, msg types.Message) {
 	}
 }
 
+// SetReactionHandler registers where message-reaction events go: adds and
+// removals (Reaction.Removed), never the bot's own. Only a hot socket sees
+// them — a REST poll lists messages, not reactions — so a warm or cold bot
+// misses reactions until it is promoted. Call before Run.
+func (e *Engine) SetReactionHandler(fn func(types.BotRef, types.Reaction)) {
+	e.onReaction = fn
+}
+
+func (e *Engine) deliverReaction(bot types.BotRef, r types.Reaction) {
+	e.mgr.Touch(bot.KeyID) // a reaction is activity: keep the socket hot
+	if e.onReaction != nil {
+		defer func() { _ = recover() }()
+		e.onReaction(bot, r)
+	}
+}
+
 // ── tier.Actuator ───────────────────────────────────────────────────────────
 
 // ChannelRef names one channel of a clan.
@@ -555,8 +574,12 @@ func (e *Engine) OpenHot(bot types.BotRef) {
 			e.mgr.ForceTier(bot.KeyID, types.Warm)
 			e.mgr.Touch(bot.KeyID) // fresh activity → immediate re-promotion → re-dial
 		}
-		conn, err := ws.Dial(wsHost, e.cfg.WSSSL, token, bot.BotUserID, clanIDs,
-			func(m types.Message) { e.onHotMessage(bot, m) }, onClose)
+		var onReaction func(types.Reaction)
+		if e.onReaction != nil {
+			onReaction = func(r types.Reaction) { e.deliverReaction(bot, r) }
+		}
+		conn, err := ws.DialWithReactions(wsHost, e.cfg.WSSSL, token, bot.BotUserID, clanIDs,
+			func(m types.Message) { e.onHotMessage(bot, m) }, onReaction, onClose)
 		if err != nil {
 			// Loud on purpose: a bad token or unreachable WS host otherwise
 			// looks identical to a healthy idle bot from the outside.

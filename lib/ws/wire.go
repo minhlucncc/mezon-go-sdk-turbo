@@ -195,10 +195,14 @@ func BuildTypingEnvelope(channelID, clanID, senderID, senderUsername, senderDisp
 // BuildReactionEnvelope assembles a MessageReactionEvent envelope (field 26)
 // for adding a reaction to a message.  emojiID is the numeric ID for a custom
 // clan emoji (empty for Unicode emojis).  emoji is either a Unicode glyph or a
-// custom shortcode (e.g. "pepe_joy").  Action true = add, false = remove.
+// custom shortcode (e.g. "pepe_joy").  action true = add, false = remove.
+//
+// The wire field 7 is the DELETE flag: Mezon's own client (mezon-js
+// mezon-sdk socket.ts writeMessageReaction) sends `action: action_delete`. An
+// add therefore leaves it unset and carries count 1, as that client does.
 //
 // Live MessageReaction: 1 id str, 2 emoji_id i64, 3 emoji str, 4 sender_id i64,
-// 5 sender_name str, 6 sender_avatar str, 7 action bool, 8 count i32,
+// 5 sender_name str, 6 sender_avatar str, 7 action (= delete) bool, 8 count i32,
 // 9 channel_id i64, 10 message_id i64, 11 clan_id i64, 12 mode i32,
 // 13 message_sender_id i64, 14 is_public bool.
 func BuildReactionEnvelope(clanID, channelID, messageID, emojiID, emoji string, action bool, mode int32, isPublic bool) []byte {
@@ -208,7 +212,9 @@ func BuildReactionEnvelope(clanID, channelID, messageID, emojiID, emoji string, 
 	}
 	msg = appendStringField(msg, 3, emoji)
 	if action {
-		msg = appendVarintField(msg, 7, 1) // action=true
+		msg = appendVarintField(msg, 8, 1) // count
+	} else {
+		msg = appendVarintField(msg, 7, 1) // action_delete
 	}
 	msg = appendVarintField(msg, 9, id(channelID))
 	msg = appendVarintField(msg, 10, id(messageID))

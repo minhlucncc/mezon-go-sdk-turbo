@@ -68,12 +68,12 @@ type BotRef struct {
 // decoder (protobuf api.ChannelMessage) or the REST poller (ApiChannelMessage),
 // so consumers never depend on the wire format.
 type Message struct {
-	ChannelID    string
-	ClanID       string
-	MessageID    string
-	SenderID     string
-	Content      string // raw Mezon content blob (JSON {"t": "..."} typically)
-	Mentions     string // raw mentions blob (JSON [{"user_id": ...}, ...])
+	ChannelID string
+	ClanID    string
+	MessageID string
+	SenderID  string
+	Content   string // raw Mezon content blob (JSON {"t": "..."} typically)
+	Mentions  string // raw mentions blob (JSON [{"user_id": ...}, ...])
 	// Attachments is the raw attachments blob, in the same REST JSON dialect
 	// as Mentions: `[{"filename":..,"url":..,"filetype":..,"size":N}]`.
 	// A student sending an essay as a file is an ordinary message with one of
@@ -87,6 +87,43 @@ type Message struct {
 	ChannelLabel string
 	Mode         int32
 	IsPublic     bool
+	// Reaction is set only on a message made from a reaction event
+	// (Reaction.AsMessage), for consumers that route reactions through their
+	// message pipeline. The SDK never sets it on a channel message.
+	Reaction *Reaction
+}
+
+// Reaction is an inbound message-reaction event (Envelope field 26), decoded
+// with the live layout (ws.DecodeReaction). Ids are decimal snowflake strings.
+type Reaction struct {
+	ID              string
+	ClanID          string
+	ChannelID       string
+	MessageID       string // the message reacted to
+	MessageSenderID string // its author, as the reacting client reported it
+	SenderID        string // who reacted
+	SenderName      string
+	SenderAvatar    string
+	EmojiID         string // a clan emoji's id; empty for a unicode emoji
+	Emoji           string // the unicode glyph, or the clan emoji's shortname
+	// Removed is the wire `action` flag, which Mezon's own client sends as
+	// `action_delete`: true when the reaction was taken off.
+	Removed  bool
+	Count    int32
+	Mode     int32
+	IsPublic bool
+}
+
+// AsMessage is the reaction as a Message addressed to the reacted message: the
+// reactor is the sender, MessageID is the message reacted to, and Reaction
+// carries the event.
+func (r Reaction) AsMessage() Message {
+	rc := r
+	return Message{
+		ChannelID: r.ChannelID, ClanID: r.ClanID, MessageID: r.MessageID,
+		SenderID: r.SenderID, DisplayName: r.SenderName, Avatar: r.SenderAvatar,
+		Mode: r.Mode, IsPublic: r.IsPublic, Reaction: &rc,
+	}
 }
 
 // IsDM reports whether the message is a direct message (no clan).

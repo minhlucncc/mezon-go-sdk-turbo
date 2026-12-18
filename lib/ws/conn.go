@@ -46,10 +46,12 @@ type Conn struct {
 	ws        *websocket.Conn
 	botUserID string
 	onMessage func(types.Message)
-	onClose   func()
-	writeMu   sync.Mutex
-	closed    atomic.Bool
-	pingCid   atomic.Uint64 // request ids: keepalives and acknowledged sends share one sequence
+	// onReaction receives message-reaction events (nil: they are skipped).
+	onReaction func(types.Reaction)
+	onClose    func()
+	writeMu    sync.Mutex
+	closed     atomic.Bool
+	pingCid    atomic.Uint64 // request ids: keepalives and acknowledged sends share one sequence
 
 	ackMu   sync.Mutex
 	pending map[uint64]chan Ack // cid'd requests waiting for the server's reply
@@ -69,6 +71,14 @@ type Conn struct {
 // evict the conn and re-dial, or the bot goes permanently deaf while still
 // looking hot (the 2026-06-06 "works once then dies" regression).
 func Dial(host string, ssl bool, token, botUserID string, clanIDs []string, onMessage func(types.Message), onClose func()) (*Conn, error) {
+	return DialWithReactions(host, ssl, token, botUserID, clanIDs, onMessage, nil, onClose)
+}
+
+// DialWithReactions is Dial that also delivers message-reaction events to
+// onReaction — adds and removals alike (Reaction.Removed); the bot's own
+// reactions are never delivered. A nil onReaction skips them, as Dial does.
+func DialWithReactions(host string, ssl bool, token, botUserID string, clanIDs []string,
+	onMessage func(types.Message), onReaction func(types.Reaction), onClose func()) (*Conn, error) {
 	scheme := "wss"
 	if !ssl {
 		scheme = "ws"
@@ -79,7 +89,7 @@ func Dial(host string, ssl bool, token, botUserID string, clanIDs []string, onMe
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{ws: raw, botUserID: botUserID, onMessage: onMessage, onClose: onClose,
+	c := &Conn{ws: raw, botUserID: botUserID, onMessage: onMessage, onReaction: onReaction, onClose: onClose,
 		joined: make(map[string]bool, len(clanIDs))}
 	for _, id := range clanIDs {
 		_ = c.JoinClan(id)
@@ -111,6 +121,11 @@ func (c *Conn) readLoop() {
 		}
 		msg, ok, derr := DecodeChannelMessage(data)
 		if derr != nil || !ok {
+			if c.onReaction != nil {
+				if r, rok, rerr := DecodeReaction(data); rerr == nil && rok && r.SenderID != c.botUserID {
+					c.emitReaction(r)
+				}
+			}
 			continue // ping/pong/presence/etc. — or a malformed frame
 		}
 		if msg.SenderID == c.botUserID {
@@ -125,6 +140,11 @@ func (c *Conn) emit(msg types.Message) {
 	if c.onMessage != nil {
 		c.onMessage(msg)
 	}
+}
+
+func (c *Conn) emitReaction(r types.Reaction) {
+	defer func() { _ = recover() }()
+	c.onReaction(r)
 }
 
 func (c *Conn) send(env []byte) error {
