@@ -70,6 +70,27 @@ type fakeMezon struct {
 	channelCalls      int
 	// channelJoins records every ChannelJoin frame as "clan/channel/public".
 	channelJoins []string
+
+	// staleSessions models live Mezon (c0235): each exchange issues a new
+	// session that lists only the clans the bot had at that moment.
+	staleSessions bool
+	auths         int
+	issued        map[string][]string // session token → extraClans at exchange
+}
+
+func (f *fakeMezon) validToken(tok string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if tok == f.session {
+		return true
+	}
+	_, ok := f.issued[tok]
+	return ok
+}
+
+func (f *fakeMezon) validBearer(r *http.Request) bool {
+	a := r.Header.Get("Authorization")
+	return len(a) > 7 && a[:7] == "Bearer " && f.validToken(a[7:])
 }
 
 func (f *fakeMezon) handler() http.Handler {
@@ -99,9 +120,20 @@ func (f *fakeMezon) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := r.Host // session ROUTES the socket — same fake server here
+	f.mu.Lock()
+	f.auths++
+	token := f.session
+	if f.staleSessions {
+		token = fmt.Sprintf("%s-%d", f.session, f.auths)
+		if f.issued == nil {
+			f.issued = map[string][]string{}
+		}
+		f.issued[token] = append([]string(nil), f.extraClans...)
+	}
+	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"token":   f.session,
+		"token":   token,
 		"user_id": f.appID,
 		"api_url": "http://" + host,
 		"ws_url":  host,
@@ -109,7 +141,7 @@ func (f *fakeMezon) handleAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeMezon) handleClans(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+f.session {
+	if !f.validBearer(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -121,6 +153,9 @@ func (f *fakeMezon) handleClans(w http.ResponseWriter, r *http.Request) {
 	resp := protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), clan)
 	f.mu.Lock()
 	extra := append([]string(nil), f.extraClans...)
+	if f.staleSessions {
+		extra = f.issued[r.Header.Get("Authorization")[7:]]
+	}
 	f.mu.Unlock()
 	for _, c := range extra {
 		cid, _ := protowireParseUint(c)
@@ -134,7 +169,7 @@ func (f *fakeMezon) handleClans(w http.ResponseWriter, r *http.Request) {
 
 // handleChannels serves one text channel, "general" (id 77), for any clan.
 func (f *fakeMezon) handleChannels(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+f.session {
+	if !f.validBearer(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -156,7 +191,7 @@ func (f *fakeMezon) handleChannels(w http.ResponseWriter, r *http.Request) {
 // handleAccount serves the live Account wire: 1 user { 1 id i64, 2 username,
 // 3 display_name }.
 func (f *fakeMezon) handleAccount(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+f.session {
+	if !f.validBearer(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -173,7 +208,7 @@ func (f *fakeMezon) handleWS(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.wsToken = r.URL.Query().Get("token")
 	f.mu.Unlock()
-	if r.URL.Query().Get("token") != f.session {
+	if !f.validToken(r.URL.Query().Get("token")) {
 		http.Error(w, "bad handshake", http.StatusUnauthorized) // raw key → rejected, like live
 		return
 	}
