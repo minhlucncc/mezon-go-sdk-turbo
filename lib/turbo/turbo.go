@@ -102,6 +102,7 @@ type cachedSession struct {
 	token   string
 	wsHost  string   // session-provided socket host (e.g. sock.mezon.ai)
 	apiURL  string   // session-provided REST host
+	tcpURL  string   // session-provided node for API calls over TLS TCP (may be empty)
 	clanIDs []string // joined clans + "0" (DM space) — ClanJoin targets
 	// bot's own account names (typing indicator); empty if the lookup failed
 	username    string
@@ -216,7 +217,7 @@ func (e *Engine) session(bot types.BotRef) (token, wsHost string, clanIDs []stri
 			clanIDs = append(clanIDs, ids...)
 		}
 	}
-	cs := cachedSession{token: sess.Token, wsHost: wsHost, apiURL: sess.APIURL, clanIDs: clanIDs, fetched: time.Now()}
+	cs := cachedSession{token: sess.Token, wsHost: wsHost, apiURL: sess.APIURL, tcpURL: sess.TCPURL, clanIDs: clanIDs, fetched: time.Now()}
 	if e.accounts != nil {
 		acc, err := e.accounts.GetAccount(ctx, sess.APIURL, sess.Token)
 		if err != nil {
@@ -370,14 +371,27 @@ func (e *Engine) UploadAttachment(ctx context.Context, bot types.BotRef, channel
 	if !ok || s.apiURL == "" {
 		return "", fmt.Errorf("upload: no session for bot %s", bot.BotUserID)
 	}
-	// Over the socket, as current Mezon clients do: the HTTP route refuses a
-	// bot's session with 403 for this call.
+	// Not over HTTP: that route refuses a bot's session with 403 for this call.
 	body := rest.EncodeUploadRequest(rest.UploadAttachmentRequest{
 		Filename: filename, Filetype: filetype, Size: len(data), Width: width, Height: height, ChannelID: channelID,
 	})
-	payload, err := e.callAPI(bot, "UploadAttachmentFile", body)
-	if err != nil {
-		return "", fmt.Errorf("upload attachment: %w", err)
+	// Over the TLS TCP transport the official bot SDK uses when the session
+	// names one; the websocket gateway does not answer API calls (live: no
+	// reply), so it is only the fallback.
+	var (
+		payload []byte
+		err     error
+	)
+	if s.tcpURL != "" {
+		payload, err = ws.CallAPITCP(ctx, s.tcpURL, s.token, "UploadAttachmentFile", body, apiTimeout)
+		if err != nil {
+			return "", fmt.Errorf("upload attachment (tcp %s): %w", s.tcpURL, err)
+		}
+	} else {
+		payload, err = e.callAPI(bot, "UploadAttachmentFile", body)
+		if err != nil {
+			return "", fmt.Errorf("upload attachment (socket; session gave no tcp_url): %w", err)
+		}
 	}
 	slot, err := rest.DecodeUploadSlot(payload)
 	if err != nil {

@@ -37,6 +37,10 @@ type Session struct {
 	UserID       string
 	APIURL       string
 	WSURL        string
+	// TCPURL is the node the official bot SDK (mezon-sdk) opens its TLS
+	// "abridged" connection to, and calls Mezon's API over ("host:port" or a
+	// URL); empty when the server gave none.
+	TCPURL string
 }
 
 // Client wraps a single Mezon API base URL. A per-bot access token is supplied
@@ -100,6 +104,8 @@ func (c *Client) Authenticate(ctx context.Context, appID, apiKey string) (Sessio
 		UserIDC       string `json:"userId"`
 		APIURL        string `json:"api_url"`
 		WSURL         string `json:"ws_url"`
+		TCPURL        string `json:"tcp_url"`
+		TCPURLC       string `json:"tcpUrl"`
 	}
 	if err := json.Unmarshal(payload, &sess); err != nil {
 		return Session{}, fmt.Errorf("authenticate: bad response: %w", err)
@@ -113,9 +119,12 @@ func (c *Client) Authenticate(ctx context.Context, appID, apiKey string) (Sessio
 	if sess.UserID == "" {
 		sess.UserID = sess.UserIDC
 	}
+	if sess.TCPURL == "" {
+		sess.TCPURL = sess.TCPURLC
+	}
 	return Session{
 		Token: sess.Token, RefreshToken: sess.RefreshToken, UserID: sess.UserID,
-		APIURL: sess.APIURL, WSURL: sess.WSURL,
+		APIURL: sess.APIURL, WSURL: sess.WSURL, TCPURL: strings.TrimSpace(sess.TCPURL),
 	}, nil
 }
 

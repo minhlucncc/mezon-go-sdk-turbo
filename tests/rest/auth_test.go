@@ -35,7 +35,7 @@ func TestAuthenticateExchangesAPIKeyForSession(t *testing.T) {
 		// the client — ws_url is where the socket must dial (sock.mezon.ai).
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"token": "session-jwt", "refresh_token": "refresh-jwt", "user_id": "2062754877070643200",
-			"api_url": "https://api.mezon.ai", "ws_url": "sock.mezon.ai",
+			"api_url": "https://api.mezon.ai", "ws_url": "sock.mezon.ai", "tcp_url": " tcp.mezon.ai:7443 ",
 		})
 	}))
 	defer srv.Close()
@@ -60,7 +60,7 @@ func TestAuthenticateExchangesAPIKeyForSession(t *testing.T) {
 	if sess.Token != "session-jwt" || sess.RefreshToken != "refresh-jwt" || sess.UserID != "2062754877070643200" {
 		t.Fatalf("session mismatch: %+v", sess)
 	}
-	if sess.WSURL != "sock.mezon.ai" || sess.APIURL != "https://api.mezon.ai" {
+	if sess.WSURL != "sock.mezon.ai" || sess.APIURL != "https://api.mezon.ai" || sess.TCPURL != "tcp.mezon.ai:7443" {
 		t.Fatalf("session routing not parsed: %+v", sess)
 	}
 }
