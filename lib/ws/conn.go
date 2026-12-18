@@ -56,6 +56,11 @@ type Conn struct {
 
 	joinMu sync.Mutex
 	joined map[string]bool // clans this socket has sent ClanJoin for
+
+	// API calls over the socket (api.go), by the low 16 bits of their cid.
+	apiMu      sync.Mutex
+	apiPending map[uint16]chan apiResult
+	apiChunks  map[uint16][]byte
 }
 
 // Dial opens a lean WebSocket as a bot identity and starts the read loop. The
@@ -94,6 +99,9 @@ func (c *Conn) readLoop() {
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
 			return
+		}
+		if c.handleRaw(data) {
+			continue // an API answer frame (CallAPI)
 		}
 		if c.hasPending() {
 			if a, ok := DecodeAck(data); ok {
