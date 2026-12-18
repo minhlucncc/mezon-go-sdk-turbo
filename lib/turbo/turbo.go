@@ -66,6 +66,13 @@ type MediaLister interface {
 	ListStickers(ctx context.Context, baseURL, sessionToken string) ([]rest.ClanSticker, error)
 }
 
+// Uploader puts a file on Mezon's CDN (rest.Client satisfies it). It backs
+// UploadAttachment.
+type Uploader interface {
+	RequestUpload(ctx context.Context, baseURL, sessionToken string, r rest.UploadAttachmentRequest) (rest.UploadSlot, error)
+	PutUpload(ctx context.Context, uploadURL string, data []byte) error
+}
+
 // ClanSnapshot is one clan the bot has joined, with its text channels.
 // ChannelsKnown is false when the channel listing failed — Channels is then
 // empty for that reason, not because the clan has none.
@@ -115,6 +122,7 @@ type Engine struct {
 	dir       ClanDirectory  // nil → SyncClans unsupported
 	accounts  AccountFetcher // nil → typing carries only names set on BotRef
 	media     MediaLister    // nil → ClanMedia unsupported
+	uploader  Uploader       // nil → UploadAttachment unsupported
 	// privateChannels lists the private channels a bot is known to be in;
 	// every socket joins them on dial (nil → none). See SetPrivateChannels.
 	privateChannels func(keyID string) []ChannelRef
@@ -158,6 +166,9 @@ func New(cfg Config, rdb redis.Cmdable, lister poller.Lister, onMessage func(typ
 	}
 	if ml, ok := lister.(MediaLister); ok {
 		e.media = ml
+	}
+	if up, ok := lister.(Uploader); ok {
+		e.uploader = up
 	}
 	e.poller = poller.New(lister, e.store, e.onPollMessage, cfg.PollRPS, cfg.PollWorkers, cfg.PollPageLimit)
 	e.mgr = tier.New(cfg.Tier, e) // Engine implements tier.Actuator
@@ -328,6 +339,37 @@ func (e *Engine) ClanMedia(ctx context.Context, bot types.BotRef) ([]rest.ClanEm
 		log.Printf("list stickers failed (bot=%s): %v", bot.BotUserID, serr)
 	}
 	return emojis, stickers, nil
+}
+
+// UploadAttachment puts data on Mezon's CDN as the bot, the way the official
+// client uploads a file before posting it, and returns the URL to attach.
+// Mezon's clients render an image only through Mezon's image proxy, which
+// fetches from Mezon's own CDNs and nowhere else: an image attachment that
+// points at any other host shows as an empty placeholder.
+//
+// filetype is the upload category ("image", "video", "audio", "doc"), not the
+// MIME type the attachment then carries.
+func (e *Engine) UploadAttachment(ctx context.Context, bot types.BotRef, channelID, filename, filetype string, data []byte, width, height int) (string, error) {
+	if e.uploader == nil || e.auth == nil {
+		return "", fmt.Errorf("upload: no uploader configured")
+	}
+	e.session(bot)
+	e.mu.Lock()
+	s, ok := e.sessions[bot.KeyID]
+	e.mu.Unlock()
+	if !ok || s.apiURL == "" {
+		return "", fmt.Errorf("upload: no session for bot %s", bot.BotUserID)
+	}
+	slot, err := e.uploader.RequestUpload(ctx, s.apiURL, s.token, rest.UploadAttachmentRequest{
+		Filename: filename, Filetype: filetype, Size: len(data), Width: width, Height: height, ChannelID: channelID,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := e.uploader.PutUpload(ctx, slot.UploadURL, data); err != nil {
+		return "", err
+	}
+	return slot.PublicURL, nil
 }
 
 // dropSession forgets a bot's cached session (e.g. after a failed dial — the
