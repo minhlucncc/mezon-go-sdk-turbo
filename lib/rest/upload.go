@@ -42,8 +42,19 @@ type UploadSlot struct {
 	PublicURL string
 }
 
-// RequestUpload calls POST /mezon.api.Mezon/UploadAttachmentFile.
+// RequestUpload calls POST /mezon.api.Mezon/UploadAttachmentFile over HTTP.
+// Live, that route refuses a bot's session with 403: turbo.Engine asks over
+// the socket instead (EncodeUploadRequest / DecodeUploadSlot).
 func (c *Client) RequestUpload(ctx context.Context, baseURL, sessionToken string, r UploadAttachmentRequest) (UploadSlot, error) {
+	payload, err := c.rpc(ctx, baseURL, sessionToken, "UploadAttachmentFile", EncodeUploadRequest(r))
+	if err != nil {
+		return UploadSlot{}, fmt.Errorf("upload attachment: %w", err)
+	}
+	return DecodeUploadSlot(payload)
+}
+
+// EncodeUploadRequest is the protobuf UploadAttachmentRequest.
+func EncodeUploadRequest(r UploadAttachmentRequest) []byte {
 	var req []byte
 	req = protowire.AppendString(protowire.AppendTag(req, 1, protowire.BytesType), r.Filename)
 	req = protowire.AppendString(protowire.AppendTag(req, 2, protowire.BytesType), r.Filetype)
@@ -58,10 +69,11 @@ func (c *Client) RequestUpload(ctx context.Context, baseURL, sessionToken string
 	if id, err := strconv.ParseUint(r.ChannelID, 10, 64); err == nil && id > 0 {
 		req = protowire.AppendVarint(protowire.AppendTag(req, 7, protowire.VarintType), id)
 	}
-	payload, err := c.rpc(ctx, baseURL, sessionToken, "UploadAttachmentFile", req)
-	if err != nil {
-		return UploadSlot{}, fmt.Errorf("upload attachment: %w", err)
-	}
+	return req
+}
+
+// DecodeUploadSlot reads an UploadAttachment answer.
+func DecodeUploadSlot(payload []byte) (UploadSlot, error) {
 	var slot UploadSlot
 	cdn := uint64(0)
 	walk(payload, func(num protowire.Number, v uint64, b []byte) {

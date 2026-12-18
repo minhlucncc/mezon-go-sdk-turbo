@@ -40,8 +40,13 @@ func (c *Client) ListEmojis(ctx context.Context, baseURL, sessionToken string) (
 	if err != nil {
 		return nil, fmt.Errorf("list emojis: %w", err)
 	}
+	return DecodeEmojis(payload)
+}
+
+// DecodeEmojis reads an EmojiListedResponse.
+func DecodeEmojis(payload []byte) ([]ClanEmoji, error) {
 	var out []ClanEmoji
-	err = eachRepeated(payload, func(item []byte) {
+	err := eachRepeated(payload, func(item []byte) {
 		var e ClanEmoji
 		walk(item, func(num protowire.Number, v uint64, b []byte) {
 			switch num {
@@ -80,8 +85,13 @@ func (c *Client) ListStickers(ctx context.Context, baseURL, sessionToken string)
 	if err != nil {
 		return nil, fmt.Errorf("list stickers: %w", err)
 	}
+	return DecodeStickers(payload)
+}
+
+// DecodeStickers reads a StickerListedResponse.
+func DecodeStickers(payload []byte) ([]ClanSticker, error) {
 	var out []ClanSticker
-	err = eachRepeated(payload, func(item []byte) {
+	err := eachRepeated(payload, func(item []byte) {
 		var s ClanSticker
 		walk(item, func(num protowire.Number, v uint64, b []byte) {
 			switch num {

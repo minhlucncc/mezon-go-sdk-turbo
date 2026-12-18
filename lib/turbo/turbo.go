@@ -327,8 +327,15 @@ func (e *Engine) ClanMedia(ctx context.Context, bot types.BotRef) ([]rest.ClanEm
 	if !ok || s.apiURL == "" {
 		return nil, nil, fmt.Errorf("clan media: no session for bot %s", bot.BotUserID)
 	}
-	emojis, eerr := e.media.ListEmojis(ctx, s.apiURL, s.token)
-	stickers, serr := e.media.ListStickers(ctx, s.apiURL, s.token)
+	// Over the socket first, as current Mezon clients do; HTTP as a fallback.
+	emojis, eerr := e.socketList(bot, "GetListEmojisByUserId", rest.DecodeEmojis)
+	if eerr != nil {
+		emojis, eerr = e.media.ListEmojis(ctx, s.apiURL, s.token)
+	}
+	stickers, serr := e.socketListStickers(bot)
+	if serr != nil {
+		stickers, serr = e.media.ListStickers(ctx, s.apiURL, s.token)
+	}
 	if eerr != nil && serr != nil {
 		return nil, nil, fmt.Errorf("clan media: %v; %v", eerr, serr)
 	}
@@ -360,9 +367,16 @@ func (e *Engine) UploadAttachment(ctx context.Context, bot types.BotRef, channel
 	if !ok || s.apiURL == "" {
 		return "", fmt.Errorf("upload: no session for bot %s", bot.BotUserID)
 	}
-	slot, err := e.uploader.RequestUpload(ctx, s.apiURL, s.token, rest.UploadAttachmentRequest{
+	// Over the socket, as current Mezon clients do: the HTTP route refuses a
+	// bot's session with 403 for this call.
+	body := rest.EncodeUploadRequest(rest.UploadAttachmentRequest{
 		Filename: filename, Filetype: filetype, Size: len(data), Width: width, Height: height, ChannelID: channelID,
 	})
+	payload, err := e.callAPI(bot, "UploadAttachmentFile", body)
+	if err != nil {
+		return "", fmt.Errorf("upload attachment: %w", err)
+	}
+	slot, err := rest.DecodeUploadSlot(payload)
 	if err != nil {
 		return "", err
 	}
@@ -370,6 +384,37 @@ func (e *Engine) UploadAttachment(ctx context.Context, bot types.BotRef, channel
 		return "", err
 	}
 	return slot.PublicURL, nil
+}
+
+// apiTimeout bounds one Mezon API call over the socket.
+const apiTimeout = 15 * time.Second
+
+// callAPI calls one Mezon API method over the bot's socket (hot, or a
+// transient one), the way current Mezon clients call the API.
+func (e *Engine) callAPI(bot types.BotRef, method string, body []byte) ([]byte, error) {
+	var payload []byte
+	err := e.withConn(bot, func(c *ws.Conn) error {
+		var err error
+		payload, err = c.CallAPI(method, body, apiTimeout)
+		return err
+	})
+	return payload, err
+}
+
+func (e *Engine) socketList(bot types.BotRef, method string, decode func([]byte) ([]rest.ClanEmoji, error)) ([]rest.ClanEmoji, error) {
+	payload, err := e.callAPI(bot, method, nil)
+	if err != nil {
+		return nil, err
+	}
+	return decode(payload)
+}
+
+func (e *Engine) socketListStickers(bot types.BotRef) ([]rest.ClanSticker, error) {
+	payload, err := e.callAPI(bot, "GetListStickersByUserId", nil)
+	if err != nil {
+		return nil, err
+	}
+	return rest.DecodeStickers(payload)
 }
 
 // dropSession forgets a bot's cached session (e.g. after a failed dial — the
