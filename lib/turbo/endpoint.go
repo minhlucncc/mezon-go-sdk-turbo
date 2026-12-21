@@ -148,6 +148,21 @@ func (e *Engine) callAPITCP(ctx context.Context, bot types.BotRef, s cachedSessi
 	if errors.As(err, &apiErr) {
 		return nil, err // the node answered: asking elsewhere would not help
 	}
+	// c0242 — the node refused the session token (HTTP 401/403, then a
+	// close): the node is fine, the session is not. Exchange it and try the
+	// same node once more.
+	var refused *ws.NodeHTTPError
+	if errors.As(err, &refused) && refused.TokenRefused() {
+		e.dropSession(bot.KeyID)
+		fresh, ferr := e.sessionWithin(bot, sessionTTL)
+		if ferr != nil {
+			return nil, fmt.Errorf("%w (and a new session: %v)", err, ferr)
+		}
+		if source == "login" && fresh.tcpURL != "" {
+			addr = fresh.tcpURL
+		}
+		return e.tcpAttempt(ctx, bot, fresh, method, body, addr, source, answer)
+	}
 	if source == "healthy endpoint" {
 		e.forgetNode(bot)
 	}
@@ -180,6 +195,13 @@ func attemptLine(bot types.BotRef, method, tcpURL, source, answer string, at ws.
 		got = fmt.Sprintf("first %d bytes % x", len(at.FirstBytes), at.FirstBytes)
 	case at.TimedOut:
 		got = "no bytes before the timeout"
+	}
+	// c0242 — whether the node answered a ping before the request went: a
+	// node that pongs and then ignores the request is not a dead node.
+	if at.Ready {
+		got += " (answered a ping before the request)"
+	} else if at.Addr != "" {
+		got += " (answered no ping)"
 	}
 	if answer == "" {
 		answer = "(not asked)"

@@ -85,6 +85,12 @@ func fakeTCPNode(t *testing.T, seen chan<- tcpSeen, status uint16, answer []byte
 		_, _ = io.ReadFull(r, tok)
 		got.token = strings.TrimRight(string(tok), "\x00")
 		lead, _ = r.ReadByte()
+		for lead == 0x00 { // c0242: pings before the request, answered
+			cid := make([]byte, 2)
+			_, _ = io.ReadFull(r, cid)
+			_, _ = c.Write(append([]byte{0x00}, cid...))
+			lead, _ = r.ReadByte()
+		}
 		env := make([]byte, readLen(t, r, lead))
 		_, _ = io.ReadFull(r, env)
 		for b := env; len(b) > 0 && b[0] != 0; {
@@ -220,5 +226,117 @@ func TestCallAPITCPTraceKeepsTheFirstBytes(t *testing.T) {
 	}
 	if at.Addr != ln.Addr().String() || !strings.HasPrefix(string(at.FirstBytes), "HTTP/1.1 400") || len(at.FirstBytes) != ws.TCPFirstBytes {
 		t.Fatalf("attempt = %+v", at)
+	}
+}
+
+// c0242 — a node that, like the suspected live one, keeps nothing that came in
+// the same read as the handshake: a request written with the handshake is lost
+// and never answered. It answers pings, and the first request it does read.
+func fakeHandshakeOnlyNode(t *testing.T, answer []byte, pongs bool) string {
+	t.Helper()
+	s := httptest.NewUnstartedServer(nil)
+	s.StartTLS()
+	cert := s.TLS.Certificates[0]
+	s.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	prev := ws.TLSConfig
+	ws.TLSConfig = func(string) *tls.Config { return &tls.Config{InsecureSkipVerify: true} }
+	t.Cleanup(func() { ws.TLSConfig = prev })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		first := make([]byte, 4096)
+		if n, err := c.Read(first); err != nil || n == 0 || first[0] != 0xef {
+			return // the handshake, and whatever came with it, is consumed here
+		}
+		r := bufio.NewReader(c)
+		for {
+			lead, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			if lead == 0x00 {
+				cid := make([]byte, 2)
+				if _, err := io.ReadFull(r, cid); err != nil {
+					return
+				}
+				if pongs {
+					_, _ = c.Write(append([]byte{0x00}, cid...))
+				}
+				continue
+			}
+			env := make([]byte, readLen(t, r, lead))
+			if _, err := io.ReadFull(r, env); err != nil {
+				return
+			}
+			_, _ = c.Write(tcpRaw(1, 0, true, answer))
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// The request goes only once the node has answered a ping: a node that drops
+// what came with the handshake still answers it.
+func TestCallAPITCPSendsTheRequestAfterTheNodeIsReady(t *testing.T) {
+	answer := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "slot")
+	addr := fakeHandshakeOnlyNode(t, answer, true)
+	got, at, err := ws.CallAPITCPTrace(context.Background(), addr, "tok", "UploadAttachmentFile", []byte("\x0a\x01a"), 5*time.Second)
+	if err != nil {
+		t.Fatalf("a node that drops what came with the handshake: %v (attempt %+v)", err, at)
+	}
+	if string(got) != string(answer) || !at.Ready {
+		t.Fatalf("answer = %q, attempt = %+v", got, at)
+	}
+}
+
+// A node that never answers a ping still gets the request, after a bounded wait.
+func TestCallAPITCPSendsTheRequestWhenPingsGoUnanswered(t *testing.T) {
+	answer := []byte("\x0a\x04slot")
+	addr := fakeHandshakeOnlyNode(t, answer, false)
+	start := time.Now()
+	got, at, err := ws.CallAPITCPTrace(context.Background(), addr, "tok", "UploadAttachmentFile", nil, 8*time.Second)
+	if err != nil || string(got) != string(answer) || at.Ready {
+		t.Fatalf("got %q, attempt %+v, err %v", got, at, err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("waited %s for pongs that never came", d)
+	}
+}
+
+// A node that refuses the token answers HTTP and closes: that is reported as
+// a refusal with its status, not read as a frame.
+func TestCallAPITCPReportsARefusedToken(t *testing.T) {
+	s := httptest.NewUnstartedServer(nil)
+	s.StartTLS()
+	cert := s.TLS.Certificates[0]
+	s.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	prev := ws.TLSConfig
+	ws.TLSConfig = func(string) *tls.Config { return &tls.Config{InsecureSkipVerify: true} }
+	defer func() { ws.TLSConfig = prev }()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Read(make([]byte, 512))
+		_, _ = c.Write([]byte("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"))
+	}()
+	_, _, err = ws.CallAPITCPTrace(context.Background(), ln.Addr().String(), "tok", "UploadAttachmentFile", nil, 3*time.Second)
+	var refused *ws.NodeHTTPError
+	if !errors.As(err, &refused) || refused.Status != 401 || !refused.TokenRefused() {
+		t.Fatalf("err = %v, want a NodeHTTPError 401", err)
 	}
 }
