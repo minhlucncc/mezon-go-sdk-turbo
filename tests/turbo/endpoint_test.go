@@ -256,6 +256,16 @@ func TestUploadLogsEachFailedAttemptWithoutCredentials(t *testing.T) {
 	if !strings.Contains(out, `tcp_url="`+g.healthyTCP+`"`) || !strings.Contains(out, "session_id=<") {
 		t.Errorf("the healthy endpoint answer is not in the log, redacted:\n%s", out)
 	}
+	// c0243 — the error alone says where each attempt went and what came
+	// back, so the worker's upload probe can report it without the log.
+	for _, addr := range []string{g.loginTCP, g.healthyTCP} {
+		if !strings.Contains(err.Error(), "dialed "+addr) {
+			t.Errorf("the error does not name the attempt at %s: %v", addr, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "server: ") {
+		t.Errorf("the error does not say what the node answered: %v", err)
+	}
 	for _, secret := range []string{epAPIKey, epToken, epSessionID} {
 		if strings.Contains(out, secret) || strings.Contains(err.Error(), secret) {
 			t.Fatalf("a credential reached the log or error:\n%s\n%v", out, err)
