@@ -182,13 +182,17 @@ func (e *Engine) tcpAttempt(ctx context.Context, bot types.BotRef, s cachedSessi
 	payload, at, err := ws.CallAPITCPTrace(ctx, addr, s.token, method, body, tcpAttemptTimeout)
 	if err != nil {
 		log.Print(attemptLine(bot, method, addr, source, answer, at, err))
+		// c0243 — the error says where the attempt went and what came back,
+		// so a caller (the worker's upload probe) can report it without the
+		// log. %w keeps APIError and NodeHTTPError matchable.
+		return payload, fmt.Errorf("%w [dialed %s from %s; server: %s]", err, at.Addr, source, serverSaw(at))
 	}
 	return payload, err
 }
 
-// attemptLine is the one log line for a failed TCP API attempt. It names the
-// token kind sent, never the token.
-func attemptLine(bot types.BotRef, method, tcpURL, source, answer string, at ws.TCPAttempt, err error) string {
+// serverSaw says what a TCP attempt got back from the node, without any
+// credential: the first bytes or none, and whether a ping was answered.
+func serverSaw(at ws.TCPAttempt) string {
 	got := "no bytes"
 	switch {
 	case len(at.FirstBytes) > 0:
@@ -203,6 +207,13 @@ func attemptLine(bot types.BotRef, method, tcpURL, source, answer string, at ws.
 	} else if at.Addr != "" {
 		got += " (answered no ping)"
 	}
+	return got
+}
+
+// attemptLine is the one log line for a failed TCP API attempt. It names the
+// token kind sent, never the token.
+func attemptLine(bot types.BotRef, method, tcpURL, source, answer string, at ws.TCPAttempt, err error) string {
+	got := serverSaw(at)
 	if answer == "" {
 		answer = "(not asked)"
 	}
