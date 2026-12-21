@@ -340,3 +340,58 @@ func TestCallAPITCPReportsARefusedToken(t *testing.T) {
 		t.Fatalf("err = %v, want a NodeHTTPError 401", err)
 	}
 }
+
+// c0244 — live, Mezon answered UploadAttachmentFile for a bot with an
+// Envelope carrying the request's cid and an error {403, "Permission
+// denied."}, not a raw frame. These are its bytes, after the pong.
+var liveRefusal = []byte{0x07, 0x08, 0x01, 0x62, 0x17, 0x08, 0x93, 0x03, 0x12, 0x12,
+	'P', 'e', 'r', 'm', 'i', 's', 's', 'i', 'o', 'n', ' ', 'd', 'e', 'n', 'i', 'e', 'd', '.', 0x00}
+
+func TestCallAPITCPReportsMezonsErrorEnvelopeAtOnce(t *testing.T) {
+	s := httptest.NewUnstartedServer(nil)
+	s.StartTLS()
+	cert := s.TLS.Certificates[0]
+	s.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	prev := ws.TLSConfig
+	ws.TLSConfig = func(string) *tls.Config { return &tls.Config{InsecureSkipVerify: true} }
+	defer func() { ws.TLSConfig = prev }()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Read(make([]byte, 4096)) // the handshake
+		r := bufio.NewReader(c)
+		for {
+			lead, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			if lead == 0x00 {
+				cid := make([]byte, 2)
+				_, _ = io.ReadFull(r, cid)
+				_, _ = c.Write(append([]byte{0x00}, cid...))
+				continue
+			}
+			_, _ = io.CopyN(io.Discard, r, int64(lead)*4)
+			_, _ = c.Write(liveRefusal)
+			time.Sleep(time.Second)
+			return
+		}
+	}()
+	start := time.Now()
+	_, _, err = ws.CallAPITCPTrace(context.Background(), ln.Addr().String(), "tok", "UploadAttachmentFile", nil, 5*time.Second)
+	var apiErr *ws.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 403 || apiErr.Message != "Permission denied." {
+		t.Fatalf("err = %v, want APIError 403 Permission denied.", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %s: the refusal was not read when it came", d)
+	}
+}
