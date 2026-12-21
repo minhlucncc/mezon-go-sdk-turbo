@@ -7,6 +7,8 @@ package turbo
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -36,6 +38,9 @@ type Config struct {
 	StateTTL      time.Duration
 	DedupCap      int64
 	PingInterval  time.Duration
+	// ClanSyncSessionAge is the oldest session clan sync and the pre-send clan
+	// check list clans with (0: clanSyncSessionAge).
+	ClanSyncSessionAge time.Duration
 }
 
 // Authenticator exchanges a bot's API key for a session (rest.Client
@@ -81,6 +86,9 @@ type ClanSnapshot struct {
 	Name          string
 	Channels      []rest.Channel
 	ChannelsKnown bool
+	// Joined is whether the bot's live socket has joined the clan after this
+	// pass; false when the bot has no live socket (c0235).
+	Joined bool
 }
 
 // AccountFetcher fetches the bot's own account (rest.Client satisfies it). The
@@ -98,7 +106,21 @@ const channelsBackoff = 6 * time.Hour
 // re-authenticating. Dial failures also drop the cached session immediately.
 const sessionTTL = 30 * time.Minute
 
+// clanSyncSessionAge is the oldest session SyncClans and the pre-send clan
+// check will list clans with. Live, a session exchanged before the bot joined a
+// clan kept listing the clans it had then: a bot added to a clan right after
+// its platform was created stayed unenrolled — and every channel post to the
+// clan was lost — until its session aged out (c0235). Clan sync runs every few
+// minutes, so this is about one exchange per bot per pass.
+const clanSyncSessionAge = time.Minute
+
+// ErrNotMember is a send to a clan the bot is not a member of, by Mezon's own
+// fresh clan listing. It wraps ws.ErrRejected: the send is definitively not
+// made, so it must not be counted as delivered.
+var ErrNotMember = fmt.Errorf("%w: the bot is not a member of the clan", ws.ErrRejected)
+
 type cachedSession struct {
+	keyHash string // which API key it was exchanged for (a rotation drops it)
 	token   string
 	wsHost  string   // session-provided socket host (e.g. sock.mezon.ai)
 	apiURL  string   // session-provided REST host
@@ -189,26 +211,48 @@ func (e *Engine) session(bot types.BotRef) (token, wsHost string, clanIDs []stri
 	if e.auth == nil {
 		return bot.BotToken, e.cfg.WSHost, nil
 	}
+	s, err := e.sessionWithin(bot, sessionTTL)
+	if err != nil {
+		log.Printf("authenticate failed (bot=%s key=%s): %v — using raw token", bot.BotUserID, bot.KeyID, err)
+		return bot.BotToken, e.cfg.WSHost, nil
+	}
+	return s.token, s.wsHost, s.clanIDs
+}
+
+func keyHash(apiKey string) string {
+	sum := sha256.Sum256([]byte(apiKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+// sessionWithin returns the bot's cached session when it was exchanged for the
+// bot's CURRENT API key less than maxAge ago, and exchanges a new one
+// otherwise. A session from a rotated key is never reused (c0235): the key id
+// stays the same across a token reset, so keying the cache by it alone kept
+// the old session for up to sessionTTL.
+func (e *Engine) sessionWithin(bot types.BotRef, maxAge time.Duration) (cachedSession, error) {
+	if e.auth == nil {
+		return cachedSession{}, fmt.Errorf("no authenticator configured")
+	}
+	kh := keyHash(bot.BotToken)
 	e.mu.Lock()
-	s, ok := e.sessions[bot.KeyID]
+	old, ok := e.sessions[bot.KeyID]
 	e.mu.Unlock()
-	if ok && time.Since(s.fetched) < sessionTTL {
-		return s.token, s.wsHost, s.clanIDs
+	if ok && old.keyHash == kh && time.Since(old.fetched) < maxAge {
+		return old, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	sess, err := e.auth.Authenticate(ctx, bot.BotUserID, bot.BotToken)
 	if err != nil {
-		log.Printf("authenticate failed (bot=%s key=%s): %v — using raw token", bot.BotUserID, bot.KeyID, err)
-		return bot.BotToken, e.cfg.WSHost, nil
+		return cachedSession{}, err
 	}
-	wsHost = strings.TrimPrefix(strings.TrimPrefix(sess.WSURL, "wss://"), "ws://")
+	wsHost := strings.TrimPrefix(strings.TrimPrefix(sess.WSURL, "wss://"), "ws://")
 	if wsHost == "" {
 		wsHost = e.cfg.WSHost
 	}
 	// "0" is the DM space (official SDK convention); clan messages need an
 	// explicit ClanJoin per joined clan or the socket stays silent.
-	clanIDs = []string{"0"}
+	clanIDs := []string{"0"}
 	if e.clans != nil {
 		ids, err := e.clans.ListClanIDs(ctx, sess.APIURL, sess.Token)
 		if err != nil {
@@ -217,8 +261,13 @@ func (e *Engine) session(bot types.BotRef) (token, wsHost string, clanIDs []stri
 			clanIDs = append(clanIDs, ids...)
 		}
 	}
-	cs := cachedSession{token: sess.Token, wsHost: wsHost, apiURL: sess.APIURL, tcpURL: sess.TCPURL, clanIDs: clanIDs, fetched: time.Now()}
-	if e.accounts != nil {
+	cs := cachedSession{keyHash: kh, token: sess.Token, wsHost: wsHost, apiURL: sess.APIURL, tcpURL: sess.TCPURL,
+		clanIDs: clanIDs, fetched: time.Now()}
+	if ok && old.keyHash == kh {
+		// A refresh keeps the names it already had if the lookup now fails.
+		cs.username, cs.displayName = old.username, old.displayName
+	}
+	if e.accounts != nil && (cs.username == "" && cs.displayName == "") {
 		acc, err := e.accounts.GetAccount(ctx, sess.APIURL, sess.Token)
 		if err != nil {
 			log.Printf("get account failed (bot=%s key=%s): %v — typing will show the bot id", bot.BotUserID, bot.KeyID, err)
@@ -229,7 +278,7 @@ func (e *Engine) session(bot types.BotRef) (token, wsHost string, clanIDs []stri
 	e.mu.Lock()
 	e.sessions[bot.KeyID] = cs
 	e.mu.Unlock()
-	return sess.Token, wsHost, clanIDs
+	return cs, nil
 }
 
 // SyncClans lists the clans the bot has joined, with each clan's text
@@ -243,14 +292,25 @@ func (e *Engine) SyncClans(ctx context.Context, bot types.BotRef) ([]ClanSnapsho
 	if e.dir == nil || e.auth == nil {
 		return nil, fmt.Errorf("sync clans: no clan directory configured")
 	}
-	e.session(bot) // ensure a cached session exists
-	e.mu.Lock()
-	s, ok := e.sessions[bot.KeyID]
-	e.mu.Unlock()
-	if !ok || s.apiURL == "" {
-		return nil, fmt.Errorf("sync clans: no session for bot %s", bot.BotUserID)
+	// A recent session, not just an unexpired one: an older session may list
+	// the clans the bot had when it was exchanged (c0235).
+	s, err := e.sessionWithin(bot, e.clanSessionAge())
+	if err != nil {
+		return nil, fmt.Errorf("sync clans: authenticate: %w", err)
+	}
+	if s.apiURL == "" {
+		return nil, fmt.Errorf("sync clans: the session for bot %s names no api_url", bot.BotUserID)
 	}
 	clans, err := e.dir.ListClans(ctx, s.apiURL, s.token)
+	var herr *rest.HTTPError
+	if errors.As(err, &herr) && herr.Status == http.StatusUnauthorized {
+		// Revoked server-side before our TTL: exchange again, once.
+		e.dropSession(bot.KeyID)
+		if s, err = e.sessionWithin(bot, e.clanSessionAge()); err != nil {
+			return nil, fmt.Errorf("sync clans: authenticate: %w", err)
+		}
+		clans, err = e.dir.ListClans(ctx, s.apiURL, s.token)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sync clans: %w", err)
 	}
@@ -313,8 +373,66 @@ func (e *Engine) SyncClans(ctx context.Context, bot types.BotRef) ([]ClanSnapsho
 				log.Printf("joined new clan (bot=%s clan=%s)", bot.BotUserID, cl.ID)
 			}
 		}
+		for i := range out {
+			out[i].Joined = conn.HasJoined(out[i].ID)
+		}
 	}
 	return out, nil
+}
+
+// ensureMember makes sure c has joined clanID before a send into it. A clan
+// the socket has not joined is looked up in a fresh clan listing: joined when
+// the bot is a member, ErrNotMember when it is not. A listing that fails lets
+// the send go ahead — the acknowledgement still decides (c0235).
+func (e *Engine) ensureMember(bot types.BotRef, c *ws.Conn, clanID string) error {
+	if clanID == "" || clanID == "0" || c.HasJoined(clanID) || e.dir == nil || e.auth == nil {
+		return nil
+	}
+	s, err := e.sessionWithin(bot, e.clanSessionAge())
+	if err != nil || s.apiURL == "" {
+		log.Printf("clan check skipped (bot=%s clan=%s): %v", bot.BotUserID, clanID, err)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	clans, err := e.dir.ListClans(ctx, s.apiURL, s.token)
+	if err != nil {
+		log.Printf("clan check skipped (bot=%s clan=%s): %v", bot.BotUserID, clanID, err)
+		return nil
+	}
+	for _, cl := range clans {
+		if cl.ID != clanID {
+			continue
+		}
+		e.mu.Lock()
+		if cur, ok := e.sessions[bot.KeyID]; ok && !containsID(cur.clanIDs, clanID) {
+			cur.clanIDs = append(cur.clanIDs, clanID)
+			e.sessions[bot.KeyID] = cur
+		}
+		e.mu.Unlock()
+		if err := c.JoinClan(clanID); err != nil {
+			return err
+		}
+		log.Printf("joined clan before sending (bot=%s clan=%s)", bot.BotUserID, clanID)
+		return nil
+	}
+	return fmt.Errorf("%w (bot=%s clan=%s)", ErrNotMember, bot.BotUserID, clanID)
+}
+
+func (e *Engine) clanSessionAge() time.Duration {
+	if e.cfg.ClanSyncSessionAge > 0 {
+		return e.cfg.ClanSyncSessionAge
+	}
+	return clanSyncSessionAge
+}
+
+func containsID(ids []string, id string) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
 }
 
 // ClanMedia lists every custom emoji and sticker the bot can use, across all
@@ -455,9 +573,13 @@ func (e *Engine) AddChannel(keyID, channelID string) error {
 }
 
 // Deregister removes a bot and closes its socket if hot.
+// Its cached session goes too: a restart (or a re-register after a token
+// rotation) exchanges a new one instead of reusing the old for up to
+// sessionTTL (c0235).
 func (e *Engine) Deregister(keyID string) {
 	e.mgr.Remove(keyID)
 	e.CloseHot(keyID)
+	e.dropSession(keyID)
 }
 
 // Run starts the ping-wheel and the tiering loop; blocks until ctx is cancelled.
@@ -724,6 +846,11 @@ func (e *Engine) SendAck(bot types.BotRef, in types.Message, text string, asRepl
 func (e *Engine) SendToAck(bot types.BotRef, channelID, clanID string, mode int32, isPublic bool, text string, opts ws.SendOpts, timeout time.Duration) (string, error) {
 	var id string
 	err := e.withConn(bot, func(c *ws.Conn) error {
+		// Mezon may take a post into a clan this socket never joined and
+		// deliver it nowhere: check membership first (c0235).
+		if err := e.ensureMember(bot, c, clanID); err != nil {
+			return err
+		}
 		var err error
 		id, err = c.SendTextAck(channelID, clanID, mode, isPublic, text, opts, timeout)
 		return err
