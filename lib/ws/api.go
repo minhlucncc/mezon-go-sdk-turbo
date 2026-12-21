@@ -50,11 +50,17 @@ var ErrUnknownAPI = errors.New("ws: unknown socket API")
 
 // APIError is a socket API call the server answered with a non-zero status.
 type APIError struct {
-	Method string
-	Code   int
+	Method  string
+	Code    int
+	Message string // Mezon's own words, when its answer carried them (c0244)
 }
 
-func (e *APIError) Error() string { return fmt.Sprintf("%s: status %d", e.Method, e.Code) }
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s: status %d: %s", e.Method, e.Code, e.Message)
+	}
+	return fmt.Sprintf("%s: status %d", e.Method, e.Code)
+}
 
 type apiResult struct {
 	code int

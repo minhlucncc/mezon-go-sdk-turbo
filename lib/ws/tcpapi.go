@@ -130,18 +130,27 @@ func readTCPAnswer(r *bufio.Reader, cid uint16) (int, []byte, error) {
 			if code&0xffff == rawFin {
 				return int(code >> 16), body, nil
 			}
-		case lead < tcpPrefixExtended:
-			if _, err := io.CopyN(io.Discard, r, int64(lead)*4); err != nil {
+		case lead <= tcpPrefixExtended:
+			n := int64(lead)
+			if lead == tcpPrefixExtended {
+				l := make([]byte, 3)
+				if _, err := io.ReadFull(r, l); err != nil {
+					return 0, nil, err
+				}
+				n = int64(l[0]) | int64(l[1])<<8 | int64(l[2])<<16
+			}
+			if n*4 > tcpMaxAnswer {
+				return 0, nil, fmt.Errorf("tcp api: frame of %d bytes", n*4)
+			}
+			env := make([]byte, n*4)
+			if _, err := io.ReadFull(r, env); err != nil {
 				return 0, nil, err
 			}
-		case lead == tcpPrefixExtended:
-			l := make([]byte, 3)
-			if _, err := io.ReadFull(r, l); err != nil {
-				return 0, nil, err
-			}
-			n := int64(l[0]) | int64(l[1])<<8 | int64(l[2])<<16
-			if _, err := io.CopyN(io.Discard, r, n*4); err != nil {
-				return 0, nil, err
+			// c0244 — Mezon refuses a call with an Envelope that carries the
+			// call's cid and an error, not with a raw frame (live: 403
+			// "Permission denied." for a bot's UploadAttachmentFile).
+			if code, msg, ok := envelopeError(env, cid); ok {
+				return 0, nil, &APIError{Code: code, Message: msg}
 			}
 		case lead == 0x82:
 			b1, err := r.ReadByte()
@@ -275,6 +284,11 @@ func CallAPITCPTrace(ctx context.Context, tcpURL, token, method string, body []b
 	}
 	status, answer, err := readTCPAnswer(r, cid)
 	at.FirstBytes = seen.got
+	var refused *APIError
+	if errors.As(err, &refused) {
+		refused.Method = method
+		return nil, at, refused
+	}
 	if err != nil {
 		var ne net.Error
 		if ctx.Err() != nil || (errors.As(err, &ne) && ne.Timeout()) {
@@ -381,4 +395,54 @@ func readHTTPRefusal(r *bufio.Reader) error {
 		e.Status, _ = strconv.Atoi(f[1])
 	}
 	return e
+}
+
+// envelopeError reads an Envelope's cid (field 1) and error (field 12:
+// code 1, message 2). ok is true only for an error answering cid.
+func envelopeError(env []byte, cid uint16) (int, string, bool) {
+	var gotCID uint64
+	var errField []byte
+	for b := env; len(b) > 0 && b[0] != 0; {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return 0, "", false
+		}
+		b = b[n:]
+		m := protowire.ConsumeFieldValue(num, typ, b)
+		if m < 0 {
+			return 0, "", false
+		}
+		switch {
+		case num == 1 && typ == protowire.VarintType:
+			gotCID, _ = protowire.ConsumeVarint(b)
+		case num == 12 && typ == protowire.BytesType:
+			errField, _ = protowire.ConsumeBytes(b)
+		}
+		b = b[m:]
+	}
+	if errField == nil || gotCID != uint64(cid) {
+		return 0, "", false
+	}
+	code, msg := 0, ""
+	for b := errField; len(b) > 0; {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			break
+		}
+		b = b[n:]
+		m := protowire.ConsumeFieldValue(num, typ, b)
+		if m < 0 {
+			break
+		}
+		switch {
+		case num == 1 && typ == protowire.VarintType:
+			v, _ := protowire.ConsumeVarint(b)
+			code = int(v)
+		case num == 2 && typ == protowire.BytesType:
+			v, _ := protowire.ConsumeBytes(b)
+			msg = string(v)
+		}
+		b = b[m:]
+	}
+	return code, msg, true
 }
