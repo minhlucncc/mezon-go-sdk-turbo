@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -191,6 +192,23 @@ type TCPAttempt struct {
 	Addr       string // host:port dialed ("" when tcp_url did not parse)
 	FirstBytes []byte // the first TCPFirstBytes bytes the server sent
 	TimedOut   bool   // the deadline passed before the answer was complete
+	Ready      bool   // the node answered a ping before the request was sent
+}
+
+// NodeHTTPError is a node answering HTTP instead of a frame: what Mezon's TCP
+// node does when it refuses the handshake's session token (401, then close).
+type NodeHTTPError struct {
+	Status int
+	Line   string // the status line, e.g. "HTTP/1.1 401 Unauthorized"
+}
+
+func (e *NodeHTTPError) Error() string {
+	return fmt.Sprintf("tcp api: the node answered %q instead of a frame", e.Line)
+}
+
+// TokenRefused reports whether the node refused the session token.
+func (e *NodeHTTPError) TokenRefused() bool {
+	return e.Status == 401 || e.Status == 403
 }
 
 // firstBytes keeps the first TCPFirstBytes bytes read through it.
@@ -233,13 +251,29 @@ func CallAPITCPTrace(ctx context.Context, tcpURL, token, method string, body []b
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	const cid = 1
-	frame := append(TCPHandshake(token), TCPEnvelopeFrame(env, cid)...)
-	if _, err := conn.Write(frame); err != nil {
-		return nil, at, fmt.Errorf("tcp api: write: %w", err)
+	// c0242 — the handshake goes alone, and the request only once the node
+	// has answered a ping. Written together, the request was lost (live: the
+	// token was accepted, then nothing for the whole timeout): the official
+	// SDK never sends one with the handshake either.
+	if _, err := conn.Write(TCPHandshake(token)); err != nil {
+		return nil, at, fmt.Errorf("tcp api: write handshake: %w", err)
 	}
 	seen := &firstBytes{r: conn}
-	status, answer, err := readTCPAnswer(bufio.NewReader(seen), cid)
+	r := bufio.NewReader(seen)
+	ready, err := awaitReady(conn, r)
+	at.Ready = ready
+	if err != nil {
+		at.FirstBytes = seen.got
+		return nil, at, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	const cid = 1
+	if _, err := conn.Write(TCPEnvelopeFrame(env, cid)); err != nil {
+		return nil, at, fmt.Errorf("tcp api: write: %w", err)
+	}
+	status, answer, err := readTCPAnswer(r, cid)
 	at.FirstBytes = seen.got
 	if err != nil {
 		var ne net.Error
@@ -253,4 +287,98 @@ func CallAPITCPTrace(ctx context.Context, tcpURL, token, method string, body []b
 		return nil, at, &APIError{Method: method, Code: status}
 	}
 	return trimZeroPadding(answer), at, nil
+}
+
+const (
+	// readyPings is how many pings are sent before the request goes anyway.
+	readyPings = 3
+	// readyWait is how long one ping is waited for.
+	readyWait = time.Second
+)
+
+// awaitReady pings the node until it answers, at most readyPings times. It
+// reports whether a pong came; a node that answers none still gets the
+// request (false, nil). A node that answers HTTP refused the handshake.
+func awaitReady(conn net.Conn, r *bufio.Reader) (bool, error) {
+	for i := 1; i <= readyPings; i++ {
+		_ = conn.SetDeadline(time.Now().Add(readyWait))
+		if _, err := conn.Write([]byte{0x00, 0x00, byte(i)}); err != nil {
+			return false, fmt.Errorf("tcp api: write ping: %w", err)
+		}
+		pong, err := readUntilPong(r)
+		if pong {
+			return true, nil
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			continue
+		}
+		return false, err
+	}
+	return false, nil
+}
+
+// readUntilPong reads frames until a pong; anything else is skipped. The
+// first frame of the connection may be the node's HTTP refusal.
+func readUntilPong(r *bufio.Reader) (bool, error) {
+	for {
+		lead, err := r.Peek(1)
+		if err != nil {
+			return false, err
+		}
+		if lead[0] == 'H' {
+			if head, err := r.Peek(5); err == nil && string(head) == "HTTP/" {
+				return false, readHTTPRefusal(r)
+			}
+		}
+		if lead[0] == 0x00 {
+			if _, err := r.Discard(3); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		if err := skipFrame(r); err != nil {
+			return false, err
+		}
+	}
+}
+
+// skipFrame reads one non-pong frame and drops it.
+func skipFrame(r *bufio.Reader) error {
+	lead, err := r.ReadByte()
+	if err != nil {
+		return err
+	}
+	var n int64
+	switch {
+	case lead == rawPrefix:
+		hdr := make([]byte, tcpRawHeaderLen-1)
+		if _, err := io.ReadFull(r, hdr); err != nil {
+			return err
+		}
+		n = int64(binary.BigEndian.Uint32(hdr[6:10]))
+	case lead < tcpPrefixExtended:
+		n = int64(lead) * 4
+	case lead == tcpPrefixExtended:
+		l := make([]byte, 3)
+		if _, err := io.ReadFull(r, l); err != nil {
+			return err
+		}
+		n = (int64(l[0]) | int64(l[1])<<8 | int64(l[2])<<16) * 4
+	default:
+		return fmt.Errorf("tcp api: unexpected lead byte 0x%02x", lead)
+	}
+	_, err = io.CopyN(io.Discard, r, n)
+	return err
+}
+
+// readHTTPRefusal reads the node's HTTP status line into a NodeHTTPError.
+func readHTTPRefusal(r *bufio.Reader) error {
+	line, _ := r.ReadString('\n')
+	line = strings.TrimSpace(line)
+	e := &NodeHTTPError{Line: line}
+	if f := strings.Fields(line); len(f) >= 2 {
+		e.Status, _ = strconv.Atoi(f[1])
+	}
+	return e
 }

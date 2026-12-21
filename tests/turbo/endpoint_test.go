@@ -1,11 +1,13 @@
 package turbo_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -84,8 +86,10 @@ func refusedAddr(t *testing.T) string {
 }
 
 // uploadNode is a TLS node that answers every API request with an upload
-// slot whose PUT URL is putURL; tokens records the handshake tokens.
-func uploadNode(t *testing.T, putURL string, tokens chan<- string) string {
+// slot whose PUT URL is putURL; tokens records the handshake tokens. Like
+// Mezon's node it keeps nothing that came with the handshake, answers pings,
+// and (c0242) refuses the first `refuse` handshakes with HTTP 401 and a close.
+func uploadNode(t *testing.T, putURL string, tokens chan<- string, refuse ...int) string {
 	t.Helper()
 	s := httptest.NewUnstartedServer(nil)
 	s.StartTLS()
@@ -101,6 +105,11 @@ func uploadNode(t *testing.T, putURL string, tokens chan<- string) string {
 	t.Cleanup(func() { ws.TLSConfig = prev })
 	answer := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "0/1/chart.png")
 	answer = protowire.AppendString(protowire.AppendTag(answer, 2, protowire.BytesType), putURL)
+	var mu sync.Mutex
+	refusals := 0
+	if len(refuse) > 0 {
+		refusals = refuse[0]
+	}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -114,13 +123,40 @@ func uploadNode(t *testing.T, putURL string, tokens chan<- string) string {
 				if n > 2 && buf[0] == 0xef {
 					tokens <- strings.TrimRight(string(buf[2:2+int(buf[1])*4]), "\x00")
 				}
-				f := make([]byte, 11)
-				f[0] = 0xff
-				binary.BigEndian.PutUint16(f[1:3], 1)
-				binary.BigEndian.PutUint32(f[3:7], 0xff)
-				binary.BigEndian.PutUint32(f[7:11], uint32(len(answer)))
-				_, _ = c.Write(append(f, answer...))
-				time.Sleep(100 * time.Millisecond)
+				mu.Lock()
+				refused := refusals > 0
+				if refused {
+					refusals--
+				}
+				mu.Unlock()
+				if refused {
+					_, _ = c.Write([]byte("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"))
+					return
+				}
+				r := bufio.NewReader(c)
+				for {
+					lead, err := r.ReadByte()
+					if err != nil {
+						return
+					}
+					if lead == 0x00 {
+						cid := make([]byte, 2)
+						if _, err := io.ReadFull(r, cid); err != nil {
+							return
+						}
+						_, _ = c.Write(append([]byte{0x00}, cid...))
+						continue
+					}
+					if _, err := io.CopyN(io.Discard, r, int64(lead)*4); err != nil {
+						return
+					}
+					f := make([]byte, 11)
+					f[0] = 0xff
+					binary.BigEndian.PutUint16(f[1:3], 1)
+					binary.BigEndian.PutUint32(f[3:7], 0xff)
+					binary.BigEndian.PutUint32(f[7:11], uint32(len(answer)))
+					_, _ = c.Write(append(f, answer...))
+				}
 			}(c)
 		}
 	}()
@@ -224,5 +260,31 @@ func TestUploadLogsEachFailedAttemptWithoutCredentials(t *testing.T) {
 		if strings.Contains(out, secret) || strings.Contains(err.Error(), secret) {
 			t.Fatalf("a credential reached the log or error:\n%s\n%v", out, err)
 		}
+	}
+}
+
+// c0242 — a node that refuses the session token (HTTP 401, then a close) gets
+// a fresh session and one more try at the same node.
+func TestUploadExchangesTheSessionWhenTheNodeRefusesItsToken(t *testing.T) {
+	g := &gateway{}
+	srv := g.serve(t)
+	tokens := make(chan string, 4)
+	g.loginTCP = uploadNode(t, srv.URL+"/put", tokens, 1)
+	logs := captureLog(t)
+	e := newUploadEngine(t, srv.URL)
+
+	if _, err := e.UploadAttachment(context.Background(), epBot, "1", "chart.png", "image", []byte("png"), 1, 1); err != nil {
+		t.Fatalf("upload after a refused token: %v\nlog:\n%s", err, logs)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("handshakes = %d, want 2 (refused, then the fresh session)", len(tokens))
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.healthyAsks != 0 || g.puts != 1 {
+		t.Fatalf("healthy asks=%d puts=%d: a refused token is not a dead node", g.healthyAsks, g.puts)
+	}
+	if !strings.Contains(logs.String(), "HTTP/1.1 401") {
+		t.Fatalf("the refusal was not logged:\n%s", logs)
 	}
 }
