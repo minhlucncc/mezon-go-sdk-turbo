@@ -189,3 +189,36 @@ func TestTCPFraming(t *testing.T) {
 		t.Error("an empty tcp_url was accepted")
 	}
 }
+
+// c0239 — a failed call reports what the server sent first, so a wrong port
+// (an HTTP server) is told apart from silence.
+func TestCallAPITCPTraceKeepsTheFirstBytes(t *testing.T) {
+	s := httptest.NewUnstartedServer(nil)
+	s.StartTLS()
+	cert := s.TLS.Certificates[0]
+	s.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	prev := ws.TLSConfig
+	ws.TLSConfig = func(string) *tls.Config { return &tls.Config{InsecureSkipVerify: true} }
+	defer func() { ws.TLSConfig = prev }()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Read(make([]byte, 512))
+		_, _ = c.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" + strings.Repeat("x", 100)))
+	}()
+	_, at, err := ws.CallAPITCPTrace(context.Background(), ln.Addr().String(), "tok", "UploadAttachmentFile", nil, 3*time.Second)
+	if err == nil {
+		t.Fatal("an HTTP answer was accepted")
+	}
+	if at.Addr != ln.Addr().String() || !strings.HasPrefix(string(at.FirstBytes), "HTTP/1.1 400") || len(at.FirstBytes) != ws.TCPFirstBytes {
+		t.Fatalf("attempt = %+v", at)
+	}
+}
