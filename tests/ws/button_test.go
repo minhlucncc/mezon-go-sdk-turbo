@@ -50,3 +50,11 @@ func TestDecodeButtonClickIgnoresOtherFrames(t *testing.T) {
 		t.Fatalf("a reaction frame decoded as a click: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestAButtonClickAsAMessageIsFromTheClicker(t *testing.T) {
+	c, _, _ := ws.DecodeButtonClick(liveButtonClick(false))
+	m := c.AsMessage()
+	if m.SenderID != "555" || m.MessageID != "333" || m.ChannelID != "222" || m.Button == nil || m.Button.ButtonID != "mq:ab12cd:0:B" {
+		t.Fatalf("as message: %+v", m)
+	}
+}

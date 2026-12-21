@@ -91,6 +91,9 @@ type Message struct {
 	// (Reaction.AsMessage), for consumers that route reactions through their
 	// message pipeline. The SDK never sets it on a channel message.
 	Reaction *Reaction
+	// Button is set (c0242) when the "message" is a click on a button of the
+	// message MessageID (ButtonClick.AsMessage): SenderID is who clicked.
+	Button *ButtonClick
 }
 
 // Reaction is an inbound message-reaction event (Envelope field 26), decoded
@@ -137,6 +140,14 @@ type ButtonClick struct {
 	SenderID  string // the message's sender, as Mezon reports it
 	UserID    string // who clicked
 	ExtraData string
+}
+
+// AsMessage is the click as a Message addressed to the clicked message: the
+// clicker is the sender, MessageID is the message, and Button carries the
+// event. Clan, mode and name are not in a click; the receiver fills them in.
+func (c ButtonClick) AsMessage() Message {
+	cc := c
+	return Message{ChannelID: c.ChannelID, MessageID: c.MessageID, SenderID: c.UserID, Button: &cc}
 }
 
 // IsDM reports whether the message is a direct message (no clan).
