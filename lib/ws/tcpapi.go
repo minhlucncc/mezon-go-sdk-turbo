@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -177,20 +178,56 @@ var TLSConfig = func(host string) *tls.Config { return &tls.Config{ServerName: h
 // Mezon API call and returns its protobuf answer. One connection per call:
 // these calls are rare (an upload slot per reply image).
 func CallAPITCP(ctx context.Context, tcpURL, token, method string, body []byte, timeout time.Duration) ([]byte, error) {
+	answer, _, err := CallAPITCPTrace(ctx, tcpURL, token, method, body, timeout)
+	return answer, err
+}
+
+// TCPFirstBytes is how much of the server's answer a TCPAttempt keeps.
+const TCPFirstBytes = 64
+
+// TCPAttempt is what one CallAPITCPTrace saw, for a diagnostic log line. It
+// never holds the token.
+type TCPAttempt struct {
+	Addr       string // host:port dialed ("" when tcp_url did not parse)
+	FirstBytes []byte // the first TCPFirstBytes bytes the server sent
+	TimedOut   bool   // the deadline passed before the answer was complete
+}
+
+// firstBytes keeps the first TCPFirstBytes bytes read through it.
+type firstBytes struct {
+	r   io.Reader
+	got []byte
+}
+
+func (f *firstBytes) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if room := TCPFirstBytes - len(f.got); room > 0 && n > 0 {
+		f.got = append(f.got, p[:min(n, room)]...)
+	}
+	return n, err
+}
+
+// CallAPITCPTrace is CallAPITCP that also reports the address it dialed and
+// the first bytes the server answered, so a failure can be told apart: no
+// TLS, nothing at all (wrong port), an HTTP answer, or a Mezon frame.
+func CallAPITCPTrace(ctx context.Context, tcpURL, token, method string, body []byte, timeout time.Duration) ([]byte, TCPAttempt, error) {
+	var at TCPAttempt
 	env, err := BuildAPIRequestEnvelope(method, body)
 	if err != nil {
-		return nil, err
+		return nil, at, err
 	}
 	host, port, err := TCPAddr(tcpURL)
 	if err != nil {
-		return nil, err
+		return nil, at, err
 	}
+	at.Addr = net.JoinHostPort(host, port)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	d := tls.Dialer{Config: TLSConfig(host)}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := d.DialContext(ctx, "tcp", at.Addr)
 	if err != nil {
-		return nil, fmt.Errorf("tcp api: dial %s: %w", host, err)
+		at.TimedOut = ctx.Err() != nil
+		return nil, at, fmt.Errorf("tcp api: dial %s: %w", at.Addr, err)
 	}
 	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -199,17 +236,21 @@ func CallAPITCP(ctx context.Context, tcpURL, token, method string, body []byte, 
 	const cid = 1
 	frame := append(TCPHandshake(token), TCPEnvelopeFrame(env, cid)...)
 	if _, err := conn.Write(frame); err != nil {
-		return nil, fmt.Errorf("tcp api: write: %w", err)
+		return nil, at, fmt.Errorf("tcp api: write: %w", err)
 	}
-	status, answer, err := readTCPAnswer(bufio.NewReader(conn), cid)
+	seen := &firstBytes{r: conn}
+	status, answer, err := readTCPAnswer(bufio.NewReader(seen), cid)
+	at.FirstBytes = seen.got
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%s: %w", method, ErrNoAck)
+		var ne net.Error
+		if ctx.Err() != nil || (errors.As(err, &ne) && ne.Timeout()) {
+			at.TimedOut = true
+			return nil, at, fmt.Errorf("%s: %w", method, ErrNoAck)
 		}
-		return nil, fmt.Errorf("tcp api: %s: %w", method, err)
+		return nil, at, fmt.Errorf("tcp api: %s: %w", method, err)
 	}
 	if status != 0 {
-		return nil, &APIError{Method: method, Code: status}
+		return nil, at, &APIError{Method: method, Code: status}
 	}
-	return trimZeroPadding(answer), nil
+	return trimZeroPadding(answer), at, nil
 }

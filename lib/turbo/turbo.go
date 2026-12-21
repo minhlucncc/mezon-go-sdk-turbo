@@ -122,10 +122,13 @@ var ErrNotMember = fmt.Errorf("%w: the bot is not a member of the clan", ws.ErrR
 type cachedSession struct {
 	keyHash string // which API key it was exchanged for (a rotation drops it)
 	token   string
-	wsHost  string   // session-provided socket host (e.g. sock.mezon.ai)
-	apiURL  string   // session-provided REST host
-	tcpURL  string   // session-provided node for API calls over TLS TCP (may be empty)
-	clanIDs []string // joined clans + "0" (DM space) — ClanJoin targets
+	wsHost  string // session-provided socket host (e.g. sock.mezon.ai)
+	apiURL  string // session-provided REST host
+	tcpURL  string // session-provided node for API calls over TLS TCP (may be empty)
+	// sessionID is what the gateway's healthy endpoint is asked with (empty:
+	// the token is used, as the official SDK does).
+	sessionID string
+	clanIDs   []string // joined clans + "0" (DM space) — ClanJoin targets
 	// bot's own account names (typing indicator); empty if the lookup failed
 	username    string
 	displayName string
@@ -143,12 +146,13 @@ type Engine struct {
 	// onReaction receives message-reaction events from hot sockets (nil: the
 	// sockets skip them). See SetReactionHandler.
 	onReaction func(types.BotRef, types.Reaction)
-	auth       Authenticator  // nil → raw tokens (tests/legacy)
-	clans      ClanLister     // nil → dial joins no clans
-	dir        ClanDirectory  // nil → SyncClans unsupported
-	accounts   AccountFetcher // nil → typing carries only names set on BotRef
-	media      MediaLister    // nil → ClanMedia unsupported
-	uploader   Uploader       // nil → UploadAttachment unsupported
+	auth       Authenticator    // nil → raw tokens (tests/legacy)
+	clans      ClanLister       // nil → dial joins no clans
+	dir        ClanDirectory    // nil → SyncClans unsupported
+	accounts   AccountFetcher   // nil → typing carries only names set on BotRef
+	media      MediaLister      // nil → ClanMedia unsupported
+	uploader   Uploader         // nil → UploadAttachment unsupported
+	endpoints  EndpointResolver // nil → the session's tcp_url only
 	// privateChannels lists the private channels a bot is known to be in;
 	// every socket joins them on dial (nil → none). See SetPrivateChannels.
 	privateChannels func(keyID string) []ChannelRef
@@ -160,6 +164,8 @@ type Engine struct {
 	hot        map[string]*ws.Conn
 	opening    map[string]struct{}
 	sessions   map[string]cachedSession // keyID → exchanged session
+	// nodes caches the gateway's healthy-endpoint answer per bot (c0239).
+	nodes map[string]cachedNode
 }
 
 // New builds an engine. lister is the REST capability (rest.New(apiBase)
@@ -177,6 +183,7 @@ func New(cfg Config, rdb redis.Cmdable, lister poller.Lister, onMessage func(typ
 		noChannels: make(map[string]time.Time),
 		opening:    make(map[string]struct{}),
 		sessions:   make(map[string]cachedSession),
+		nodes:      make(map[string]cachedNode),
 	}
 	if auth, ok := lister.(Authenticator); ok {
 		e.auth = auth
@@ -195,6 +202,9 @@ func New(cfg Config, rdb redis.Cmdable, lister poller.Lister, onMessage func(typ
 	}
 	if up, ok := lister.(Uploader); ok {
 		e.uploader = up
+	}
+	if er, ok := lister.(EndpointResolver); ok {
+		e.endpoints = er
 	}
 	e.poller = poller.New(lister, e.store, e.onPollMessage, cfg.PollRPS, cfg.PollWorkers, cfg.PollPageLimit)
 	e.mgr = tier.New(cfg.Tier, e) // Engine implements tier.Actuator
@@ -262,7 +272,7 @@ func (e *Engine) sessionWithin(bot types.BotRef, maxAge time.Duration) (cachedSe
 		}
 	}
 	cs := cachedSession{keyHash: kh, token: sess.Token, wsHost: wsHost, apiURL: sess.APIURL, tcpURL: sess.TCPURL,
-		clanIDs: clanIDs, fetched: time.Now()}
+		sessionID: sess.SessionID, clanIDs: clanIDs, fetched: time.Now()}
 	if ok && old.keyHash == kh {
 		// A refresh keeps the names it already had if the lookup now fails.
 		cs.username, cs.displayName = old.username, old.displayName
@@ -493,23 +503,18 @@ func (e *Engine) UploadAttachment(ctx context.Context, bot types.BotRef, channel
 	body := rest.EncodeUploadRequest(rest.UploadAttachmentRequest{
 		Filename: filename, Filetype: filetype, Size: len(data), Width: width, Height: height, ChannelID: channelID,
 	})
-	// Over the TLS TCP transport the official bot SDK uses when the session
-	// names one; the websocket gateway does not answer API calls (live: no
-	// reply), so it is only the fallback.
-	var (
-		payload []byte
-		err     error
-	)
-	if s.tcpURL != "" {
-		payload, err = ws.CallAPITCP(ctx, s.tcpURL, s.token, "UploadAttachmentFile", body, apiTimeout)
-		if err != nil {
-			return "", fmt.Errorf("upload attachment (tcp %s): %w", s.tcpURL, err)
-		}
-	} else {
+	// Over the TLS TCP transport the official bot SDK uses, at the node the
+	// session — or, once that failed, the gateway — names (c0239). The
+	// websocket gateway does not answer API calls (live: no reply), so it is
+	// only the fallback when neither names a node.
+	payload, err := e.callAPITCP(ctx, bot, s, "UploadAttachmentFile", body)
+	if errors.Is(err, errNoNode) {
 		payload, err = e.callAPI(bot, "UploadAttachmentFile", body)
 		if err != nil {
-			return "", fmt.Errorf("upload attachment (socket; session gave no tcp_url): %w", err)
+			return "", fmt.Errorf("upload attachment (socket; no tcp_url from the session or the gateway): %w", err)
 		}
+	} else if err != nil {
+		return "", fmt.Errorf("upload attachment: %w", err)
 	}
 	slot, err := rest.DecodeUploadSlot(payload)
 	if err != nil {
