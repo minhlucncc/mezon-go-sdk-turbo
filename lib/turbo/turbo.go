@@ -146,13 +146,15 @@ type Engine struct {
 	// onReaction receives message-reaction events from hot sockets (nil: the
 	// sockets skip them). See SetReactionHandler.
 	onReaction func(types.BotRef, types.Reaction)
-	auth       Authenticator    // nil → raw tokens (tests/legacy)
-	clans      ClanLister       // nil → dial joins no clans
-	dir        ClanDirectory    // nil → SyncClans unsupported
-	accounts   AccountFetcher   // nil → typing carries only names set on BotRef
-	media      MediaLister      // nil → ClanMedia unsupported
-	uploader   Uploader         // nil → UploadAttachment unsupported
-	endpoints  EndpointResolver // nil → the session's tcp_url only
+	// onButton (c0242) receives button clicks from hot sockets (nil: skipped).
+	onButton  func(types.BotRef, types.ButtonClick)
+	auth      Authenticator    // nil → raw tokens (tests/legacy)
+	clans     ClanLister       // nil → dial joins no clans
+	dir       ClanDirectory    // nil → SyncClans unsupported
+	accounts  AccountFetcher   // nil → typing carries only names set on BotRef
+	media     MediaLister      // nil → ClanMedia unsupported
+	uploader  Uploader         // nil → UploadAttachment unsupported
+	endpoints EndpointResolver // nil → the session's tcp_url only
 	// privateChannels lists the private channels a bot is known to be in;
 	// every socket joins them on dial (nil → none). See SetPrivateChannels.
 	privateChannels func(keyID string) []ChannelRef
@@ -635,6 +637,21 @@ func (e *Engine) deliverReaction(bot types.BotRef, r types.Reaction) {
 	}
 }
 
+// SetButtonHandler (c0242) registers where button clicks on the bot's messages
+// go, never the bot's own. Like reactions, only a hot socket sees them. Call
+// before Run.
+func (e *Engine) SetButtonHandler(fn func(types.BotRef, types.ButtonClick)) {
+	e.onButton = fn
+}
+
+func (e *Engine) deliverButton(bot types.BotRef, c types.ButtonClick) {
+	e.mgr.Touch(bot.KeyID) // a click is activity: keep the socket hot
+	if e.onButton != nil {
+		defer func() { _ = recover() }()
+		e.onButton(bot, c)
+	}
+}
+
 // ── tier.Actuator ───────────────────────────────────────────────────────────
 
 // ChannelRef names one channel of a clan.
@@ -719,8 +736,15 @@ func (e *Engine) OpenHot(bot types.BotRef) {
 		if e.onReaction != nil {
 			onReaction = func(r types.Reaction) { e.deliverReaction(bot, r) }
 		}
-		conn, err := ws.DialWithReactions(wsHost, e.cfg.WSSSL, token, bot.BotUserID, clanIDs,
-			func(m types.Message) { e.onHotMessage(bot, m) }, onReaction, onClose)
+		var onButton func(types.ButtonClick)
+		if e.onButton != nil {
+			onButton = func(c types.ButtonClick) { e.deliverButton(bot, c) }
+		}
+		conn, err := ws.DialWithEvents(wsHost, e.cfg.WSSSL, token, bot.BotUserID, clanIDs, ws.Handlers{
+			OnMessage:  func(m types.Message) { e.onHotMessage(bot, m) },
+			OnReaction: onReaction,
+			OnButton:   onButton,
+		}, onClose)
 		if err != nil {
 			// Loud on purpose: a bad token or unreachable WS host otherwise
 			// looks identical to a healthy idle bot from the outside.
@@ -861,6 +885,29 @@ func (e *Engine) SendToAck(bot types.BotRef, channelID, clanID string, mode int3
 		return err
 	})
 	return id, err
+}
+
+// SendContentToAck (c0242) is SendToAck with a PRE-BUILT content blob, sent as
+// is: a card with an embed and buttons. opts' reference and mentions apply.
+func (e *Engine) SendContentToAck(bot types.BotRef, channelID, clanID string, mode int32, isPublic bool, content string, opts ws.SendOpts, timeout time.Duration) (string, error) {
+	var id string
+	err := e.withConn(bot, func(c *ws.Conn) error {
+		if err := e.ensureMember(bot, c, clanID); err != nil {
+			return err
+		}
+		var err error
+		id, err = c.SendContentAck(channelID, clanID, mode, isPublic, content, opts, timeout)
+		return err
+	})
+	return id, err
+}
+
+// UpdateContentTo (c0242) edits a message the bot sent into a pre-built content
+// blob and waits up to timeout for the server to confirm.
+func (e *Engine) UpdateContentTo(bot types.BotRef, channelID, clanID, messageID string, mode int32, isPublic bool, content string, timeout time.Duration) error {
+	return e.withConn(bot, func(c *ws.Conn) error {
+		return c.UpdateContent(channelID, clanID, messageID, mode, isPublic, content, timeout)
+	})
 }
 
 // UpdateTo replaces the content of a message the bot sent earlier and waits up

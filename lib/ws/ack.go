@@ -94,11 +94,21 @@ func BuildUpdateEnvelope(channelID, clanID, messageID string, mode int32, isPubl
 // emoji and attachments (ChannelMessageUpdate field 6). Ref, Mentions and
 // MentionEveryone are not part of an edit and are ignored.
 func BuildUpdateEnvelopeOpts(channelID, clanID, messageID string, mode int32, isPublic bool, text string, opts SendOpts) []byte {
+	return buildUpdate(channelID, clanID, messageID, mode, isPublic, BuildContentWith(text, opts.Emojis), opts)
+}
+
+// BuildUpdateEnvelopeContent edits a message into a PRE-BUILT content blob,
+// sent as is (c0242: a card with an embed and buttons).
+func BuildUpdateEnvelopeContent(channelID, clanID, messageID string, mode int32, isPublic bool, content string) []byte {
+	return buildUpdate(channelID, clanID, messageID, mode, isPublic, content, SendOpts{})
+}
+
+func buildUpdate(channelID, clanID, messageID string, mode int32, isPublic bool, content string, opts SendOpts) []byte {
 	var msg []byte
 	msg = appendVarintField(msg, 1, id(clanID))
 	msg = appendVarintField(msg, 2, id(channelID))
 	msg = appendVarintField(msg, 3, id(messageID))
-	msg = appendStringField(msg, 4, BuildContentWith(text, opts.Emojis))
+	msg = appendStringField(msg, 4, content)
 	for _, a := range opts.Attachments {
 		msg = appendAttachment(msg, 6, a)
 	}
