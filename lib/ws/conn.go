@@ -48,10 +48,12 @@ type Conn struct {
 	onMessage func(types.Message)
 	// onReaction receives message-reaction events (nil: they are skipped).
 	onReaction func(types.Reaction)
-	onClose    func()
-	writeMu    sync.Mutex
-	closed     atomic.Bool
-	pingCid    atomic.Uint64 // request ids: keepalives and acknowledged sends share one sequence
+	// onButton receives button clicks on the bot's messages (nil: skipped).
+	onButton func(types.ButtonClick)
+	onClose  func()
+	writeMu  sync.Mutex
+	closed   atomic.Bool
+	pingCid  atomic.Uint64 // request ids: keepalives and acknowledged sends share one sequence
 
 	ackMu   sync.Mutex
 	pending map[uint64]chan Ack // cid'd requests waiting for the server's reply
@@ -79,6 +81,20 @@ func Dial(host string, ssl bool, token, botUserID string, clanIDs []string, onMe
 // reactions are never delivered. A nil onReaction skips them, as Dial does.
 func DialWithReactions(host string, ssl bool, token, botUserID string, clanIDs []string,
 	onMessage func(types.Message), onReaction func(types.Reaction), onClose func()) (*Conn, error) {
+	return DialWithEvents(host, ssl, token, botUserID, clanIDs, Handlers{OnMessage: onMessage, OnReaction: onReaction}, onClose)
+}
+
+// Handlers are the inbound events a socket delivers. A nil handler skips its
+// events. None of them ever receives the bot's own message, reaction or click.
+type Handlers struct {
+	OnMessage  func(types.Message)
+	OnReaction func(types.Reaction)
+	// OnButton (c0242) receives clicks on buttons of the bot's messages.
+	OnButton func(types.ButtonClick)
+}
+
+// DialWithEvents is Dial with every inbound event the socket can deliver.
+func DialWithEvents(host string, ssl bool, token, botUserID string, clanIDs []string, h Handlers, onClose func()) (*Conn, error) {
 	scheme := "wss"
 	if !ssl {
 		scheme = "ws"
@@ -89,7 +105,7 @@ func DialWithReactions(host string, ssl bool, token, botUserID string, clanIDs [
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{ws: raw, botUserID: botUserID, onMessage: onMessage, onReaction: onReaction, onClose: onClose,
+	c := &Conn{ws: raw, botUserID: botUserID, onMessage: h.OnMessage, onReaction: h.OnReaction, onButton: h.OnButton, onClose: onClose,
 		joined: make(map[string]bool, len(clanIDs))}
 	for _, id := range clanIDs {
 		_ = c.JoinClan(id)
@@ -122,8 +138,16 @@ func (c *Conn) readLoop() {
 		msg, ok, derr := DecodeChannelMessage(data)
 		if derr != nil || !ok {
 			if c.onReaction != nil {
-				if r, rok, rerr := DecodeReaction(data); rerr == nil && rok && r.SenderID != c.botUserID {
-					c.emitReaction(r)
+				if r, rok, rerr := DecodeReaction(data); rerr == nil && rok {
+					if r.SenderID != c.botUserID {
+						c.emitReaction(r)
+					}
+					continue
+				}
+			}
+			if c.onButton != nil {
+				if b, bok, berr := DecodeButtonClick(data); berr == nil && bok && b.UserID != c.botUserID {
+					c.emitButton(b)
 				}
 			}
 			continue // ping/pong/presence/etc. — or a malformed frame
@@ -145,6 +169,11 @@ func (c *Conn) emit(msg types.Message) {
 func (c *Conn) emitReaction(r types.Reaction) {
 	defer func() { _ = recover() }()
 	c.onReaction(r)
+}
+
+func (c *Conn) emitButton(b types.ButtonClick) {
+	defer func() { _ = recover() }()
+	c.onButton(b)
 }
 
 func (c *Conn) send(env []byte) error {
@@ -217,6 +246,27 @@ func (c *Conn) SendTextAck(channelID, clanID string, mode int32, isPublic bool, 
 		return "", ErrNoAck
 	}
 	return a.MessageID, nil
+}
+
+// SendContentAck is SendTextAck with a PRE-BUILT content blob, sent as is
+// (c0242: an embed with buttons). opts' reference and mentions apply; its
+// emoji map does not (the blob is final).
+func (c *Conn) SendContentAck(channelID, clanID string, mode int32, isPublic bool, content string, opts SendOpts, timeout time.Duration) (string, error) {
+	a, err := c.request(BuildSendEnvelopeRaw(channelID, clanID, mode, isPublic, content, opts), timeout)
+	if err != nil {
+		return "", err
+	}
+	if a.MessageID == "" {
+		return "", ErrNoAck
+	}
+	return a.MessageID, nil
+}
+
+// UpdateContent edits a message this bot sent into a pre-built content blob
+// and waits up to timeout for the server to confirm.
+func (c *Conn) UpdateContent(channelID, clanID, messageID string, mode int32, isPublic bool, content string, timeout time.Duration) error {
+	_, err := c.request(BuildUpdateEnvelopeContent(channelID, clanID, messageID, mode, isPublic, content), timeout)
+	return err
 }
 
 // UpdateText replaces the content of a message this bot sent, and waits up to

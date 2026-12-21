@@ -126,6 +126,19 @@ func (r Reaction) AsMessage() Message {
 	}
 }
 
+// ButtonClick (c0242) is a user's click on a button of a message, decoded from
+// Envelope field 60 (ws.DecodeButtonClick). The click carries no clan, stream
+// mode or name: the receiver knows the message it was on. Ids are decimal
+// snowflake strings.
+type ButtonClick struct {
+	MessageID string // the message whose button was clicked
+	ChannelID string
+	ButtonID  string // the component id, verbatim
+	SenderID  string // the message's sender, as Mezon reports it
+	UserID    string // who clicked
+	ExtraData string
+}
+
 // IsDM reports whether the message is a direct message (no clan).
 func (m Message) IsDM() bool {
 	return m.ClanID == "" || m.ClanID == "0"
