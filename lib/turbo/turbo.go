@@ -147,7 +147,9 @@ type Engine struct {
 	// sockets skip them). See SetReactionHandler.
 	onReaction func(types.BotRef, types.Reaction)
 	// onButton (c0242) receives button clicks from hot sockets (nil: skipped).
-	onButton  func(types.BotRef, types.ButtonClick)
+	onButton func(types.BotRef, types.ButtonClick)
+	// onTopic receives topics being opened, from hot sockets (nil: skipped).
+	onTopic   func(types.BotRef, types.TopicOpened)
 	auth      Authenticator    // nil → raw tokens (tests/legacy)
 	clans     ClanLister       // nil → dial joins no clans
 	dir       ClanDirectory    // nil → SyncClans unsupported
@@ -600,7 +602,7 @@ func (e *Engine) Run(ctx context.Context) {
 // onHotMessage handles a socket frame — it must dedup (the socket has no prior
 // dedup), then deliver.
 func (e *Engine) onHotMessage(bot types.BotRef, msg types.Message) {
-	if seen, _ := e.store.Seen(context.Background(), bot.KeyID, msg.MessageID); seen {
+	if seen, _ := e.store.Seen(context.Background(), bot.KeyID, msg.Key()); seen {
 		return
 	}
 	e.deliver(bot, msg)
@@ -650,6 +652,18 @@ func (e *Engine) deliverButton(bot types.BotRef, c types.ButtonClick) {
 		defer func() { _ = recover() }()
 		e.onButton(bot, c)
 	}
+}
+
+// SetTopicHandler registers where a topic being opened under a message goes.
+// Only a hot socket sees it. Call before Run.
+func (e *Engine) SetTopicHandler(fn func(types.BotRef, types.TopicOpened)) {
+	e.onTopic = fn
+}
+
+func (e *Engine) deliverTopic(bot types.BotRef, o types.TopicOpened) {
+	e.mgr.Touch(bot.KeyID) // opening a topic is activity: keep the socket hot
+	defer func() { _ = recover() }()
+	e.onTopic(bot, o)
 }
 
 // ── tier.Actuator ───────────────────────────────────────────────────────────
@@ -740,10 +754,15 @@ func (e *Engine) OpenHot(bot types.BotRef) {
 		if e.onButton != nil {
 			onButton = func(c types.ButtonClick) { e.deliverButton(bot, c) }
 		}
+		var onTopic func(types.TopicOpened)
+		if e.onTopic != nil {
+			onTopic = func(o types.TopicOpened) { e.deliverTopic(bot, o) }
+		}
 		conn, err := ws.DialWithEvents(wsHost, e.cfg.WSSSL, token, bot.BotUserID, clanIDs, ws.Handlers{
 			OnMessage:  func(m types.Message) { e.onHotMessage(bot, m) },
 			OnReaction: onReaction,
 			OnButton:   onButton,
+			OnTopic:    onTopic,
 		}, onClose)
 		if err != nil {
 			// Loud on purpose: a bad token or unreachable WS host otherwise

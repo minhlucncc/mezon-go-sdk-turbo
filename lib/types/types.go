@@ -70,7 +70,8 @@ type BotRef struct {
 type Message struct {
 	ChannelID string
 	ClanID    string
-	MessageID string
+	MessageID string // unique within its channel or topic only: see Key
+	TopicID   string // the topic it was posted in; empty for the channel itself
 	SenderID  string
 	Content   string // raw Mezon content blob (JSON {"t": "..."} typically)
 	Mentions  string // raw mentions blob (JSON [{"user_id": ...}, ...])
@@ -94,6 +95,22 @@ type Message struct {
 	// Button is set (c0242) when the "message" is a click on a button of the
 	// message MessageID (ButtonClick.AsMessage): SenderID is who clicked.
 	Button *ButtonClick
+}
+
+// Key names the message among everything a bot receives. Mezon numbers messages
+// per channel and per topic, so MessageID alone repeats between them.
+func (m Message) Key() string {
+	return m.ChannelID + "/" + m.TopicID + "/" + m.MessageID
+}
+
+// TopicOpened is an inbound event (Envelope field 66): UserID opened TopicID
+// under MessageID of ChannelID. It arrives before the topic's first message.
+type TopicOpened struct {
+	TopicID   string
+	ClanID    string
+	ChannelID string
+	MessageID string
+	UserID    string
 }
 
 // Reaction is an inbound message-reaction event (Envelope field 26), decoded
