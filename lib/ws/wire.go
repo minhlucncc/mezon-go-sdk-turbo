@@ -102,6 +102,12 @@ func BuildSendEnvelope(channelID, clanID string, mode int32, isPublic bool, text
 // BuildSendEnvelopeRaw is BuildSendEnvelope with a PRE-RENDERED content blob
 // (no markdown→entity pass) — the seam the cross-SDK wire goldens lock.
 func BuildSendEnvelopeRaw(channelID, clanID string, mode int32, isPublic bool, content string, opts SendOpts) []byte {
+	return appendMessageField(nil, envChannelMessageSend, sendMessage(channelID, clanID, mode, isPublic, content, opts))
+}
+
+// sendMessage is the ChannelMessageSend message itself, without its envelope
+// field: a send carries it as Envelope field 8, an ephemeral send nests it.
+func sendMessage(channelID, clanID string, mode int32, isPublic bool, content string, opts SendOpts) []byte {
 	var msg []byte
 	msg = appendVarintField(msg, 1, id(clanID))
 	msg = appendVarintField(msg, 2, id(channelID))
@@ -136,7 +142,7 @@ func BuildSendEnvelopeRaw(channelID, clanID string, mode int32, isPublic bool, c
 	if isPublic {
 		msg = appendVarintField(msg, 11, 1)
 	}
-	return appendMessageField(nil, envChannelMessageSend, msg)
+	return msg
 }
 
 // BuildChannelJoinEnvelope assembles the ChannelJoin envelope the official
@@ -247,7 +253,7 @@ func BuildStickerEnvelope(channelID, clanID string, mode int32, isPublic bool, s
 	if isPublic {
 		msg = appendVarintField(msg, 11, 1)
 	}
-	return appendMessageField(nil, envChannelMessageSend, msg)
+	return msg
 }
 
 // BuildPingEnvelope assembles a keepalive ping (empty Ping message, field 22).

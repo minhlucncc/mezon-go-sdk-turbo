@@ -15,12 +15,13 @@ no go.work). Imported by `apps/worker-mezon-go` via `replace ../../packages/mezo
 ## Layout
 | Path | What |
 |---|---|
-| `lib/turbo/turbo.go` | Top-level **`Engine`** wiring ws+poller+state+tier. `New`, `Register`/`Deregister`, `AddChannel`, `Run`, `OpenHot`/`CloseHot`/`Poll`, `Send`/`SendTo`/`SendTyping`. Implements `tier.Actuator`. |
+| `lib/turbo/turbo.go` | Top-level **`Engine`** wiring ws+poller+state+tier. `New`, `Register`/`Deregister`, `AddChannel`, `Run`, `OpenHot`/`CloseHot`/`Poll`, `Send`/`SendTo`/`SendTyping`, `RemoveFrom`/`SendEphemeralTo`. Implements `tier.Actuator`. |
 | `lib/tier/manager.go` | Resource `Manager`: priority scoring (activity recency/rate + tenant plan weight), hot-socket budget (`MaxHot`), per-tenant fairness (`HotPerTenant`), memory-watermark demotion (`MemHighMB`/`PressureHotCap`). |
 | `lib/tier/pq.go` | `scoreHeap` max-heap (`container/heap`) selecting highest-priority bots into scarce hot slots. |
 | `lib/ws/conn.go` | Lean WebSocket client (1 KB buffers, shared write-buffer pool). |
 | `lib/ws/decode.go` | **Partial protobuf decoder** — extracts only `channel_message` (Envelope field 6), skips the ~60-field Envelope (~1.5x faster than full unmarshal). |
 | `lib/ws/wire.go` | Hand-encoded outgoing envelopes via `protowire` against the **live** server schema (codegen v0.0.34 drifted: int64 ids, shifted fields). |
+| `lib/ws/remove.go` | Message delete (`channel_message_remove`, Envelope 10) and ephemeral send (`ephemeral_message_send`, Envelope 79) — field numbers from the official JS SDK's compiled realtime protobuf; `Conn.RemoveMessage` / `Conn.SendEphemeral`, `Engine.RemoveFrom` / `Engine.SendEphemeralTo`. |
 | `lib/ws/content.go` | `BuildContent` — URLs→Mezon "lk" link entities, markdown flattening, **UTF-16 offset** mk/lk spans. |
 | `lib/ws/pingwheel.go` | `PingWheel` — single shared goroutine keeping all hot connections alive (vs one ticker per bot). |
 | `lib/rest/{rest,clans}.go` | Host-configurable wrapper over the official codegen REST client; `Authenticate` (API-key→session), `ListSince` (cursor poll, satisfies `poller.Lister`), `ListClanIDs`. |
