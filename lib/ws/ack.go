@@ -104,6 +104,11 @@ func BuildUpdateEnvelopeContent(channelID, clanID, messageID string, mode int32,
 }
 
 func buildUpdate(channelID, clanID, messageID string, mode int32, isPublic bool, content string, opts SendOpts) []byte {
+	return appendMessageField(nil, envChannelMessageUpdate, updateBody(channelID, clanID, messageID, mode, isPublic, content, opts))
+}
+
+// updateBody is the ChannelMessageUpdate itself, as UpdateChannelMessage takes it.
+func updateBody(channelID, clanID, messageID string, mode int32, isPublic bool, content string, opts SendOpts) []byte {
 	var msg []byte
 	msg = appendVarintField(msg, 1, id(clanID))
 	msg = appendVarintField(msg, 2, id(channelID))
@@ -117,5 +122,5 @@ func buildUpdate(channelID, clanID, messageID string, mode int32, isPublic bool,
 		msg = appendVarintField(msg, 8, 1)
 	}
 	msg = appendVarintField(msg, 9, 1)
-	return appendMessageField(nil, envChannelMessageUpdate, msg)
+	return msg
 }

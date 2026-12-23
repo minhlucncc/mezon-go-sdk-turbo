@@ -60,6 +60,9 @@ type SendOpts struct {
 	// Emojis maps EmojiKey(shortname) → clan emoji id; each ":shortname:" in
 	// the text that is one of them is sent as a custom emoji ("ej").
 	Emojis map[string]string
+	// TopicID posts into a topic: the discussion under one message of the
+	// channel. Empty posts to the channel itself.
+	TopicID string
 }
 
 // id encodes a decimal snowflake as the varint the live schema expects.
@@ -142,6 +145,7 @@ func sendMessage(channelID, clanID string, mode int32, isPublic bool, content st
 	if isPublic {
 		msg = appendVarintField(msg, 11, 1)
 	}
+	msg = appendVarintField(msg, 13, id(opts.TopicID))
 	return msg
 }
 

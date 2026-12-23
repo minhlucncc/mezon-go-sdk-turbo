@@ -136,6 +136,26 @@ func TestCallAPIReportsTheServersStatus(t *testing.T) {
 	}
 }
 
+// Mezon ignores an edit sent as a channel_message_update event: it takes one
+// only as the UpdateChannelMessage call its own clients make.
+func TestAnEditIsAnAPICall(t *testing.T) {
+	calls := make(chan apiCall, 1)
+	srv := fakeAPI(t, calls, 0, nil, false)
+	defer srv.Close()
+	c := dial(t, srv)
+	if err := c.UpdateContent("22", "11", "333", 2, true, cardBlob, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	call := <-calls
+	if call.name != "UpdateChannelMessage" || call.index != 181 {
+		t.Fatalf("call = %s (%d)", call.name, call.index)
+	}
+	env := protowire.AppendBytes(protowire.AppendTag(nil, 9, protowire.BytesType), call.body)
+	if got := innerString(t, env, 4); got != cardBlob {
+		t.Fatalf("content = %q", got)
+	}
+}
+
 func TestCallAPITimesOutWithoutAnAnswer(t *testing.T) {
 	calls := make(chan apiCall, 1)
 	srv := fakeAPI(t, calls, 0, nil, true)
