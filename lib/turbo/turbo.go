@@ -924,6 +924,29 @@ func (e *Engine) UpdateToOpts(bot types.BotRef, channelID, clanID, messageID str
 	})
 }
 
+// RemoveFrom deletes a message in a channel and waits up to timeout for the
+// server to confirm. ws.ErrNoAck means unconfirmed, ws.ErrRejected refused.
+func (e *Engine) RemoveFrom(bot types.BotRef, channelID, clanID, messageID string, mode int32, isPublic bool, timeout time.Duration) error {
+	return e.withConn(bot, func(c *ws.Conn) error {
+		return c.RemoveMessage(clanID, channelID, messageID, mode, isPublic, timeout)
+	})
+}
+
+// SendEphemeralTo posts text in a channel that only receiverIDs see, like
+// SendToAck (membership checked first). The id is "" when the server gave none.
+func (e *Engine) SendEphemeralTo(bot types.BotRef, receiverIDs []string, channelID, clanID string, mode int32, isPublic bool, text string, opts ws.SendOpts, timeout time.Duration) (string, error) {
+	var id string
+	err := e.withConn(bot, func(c *ws.Conn) error {
+		if err := e.ensureMember(bot, c, clanID); err != nil {
+			return err
+		}
+		var err error
+		id, err = c.SendEphemeral(receiverIDs, channelID, clanID, mode, isPublic, text, opts, timeout)
+		return err
+	})
+	return id, err
+}
+
 // withConn runs fn on the bot's hot socket, or on a transient one when the bot
 // is not hot — the same fallback SendTo uses. A transient socket stays open
 // until fn returns, so an acknowledgement it is waiting for can arrive.
