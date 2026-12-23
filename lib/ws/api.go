@@ -43,6 +43,7 @@ var apiIndex = map[string]int32{
 	"GetListEmojisByUserId":   16,
 	"GetListStickersByUserId": 25,
 	"UploadAttachmentFile":    62,
+	"UpdateChannelMessage":    181,
 }
 
 // ErrUnknownAPI is a method the socket API table does not name.
@@ -147,7 +148,18 @@ func (c *Conn) CallAPI(method string, body []byte, timeout time.Duration) ([]byt
 	}
 	c.apiPending[key] = ch
 	c.apiMu.Unlock()
+	// A refused call may be answered with an Error envelope, not a raw frame.
+	refused := make(chan Ack, 1)
+	c.ackMu.Lock()
+	if c.pending == nil {
+		c.pending = make(map[uint64]chan Ack)
+	}
+	c.pending[cid] = refused
+	c.ackMu.Unlock()
 	defer func() {
+		c.ackMu.Lock()
+		delete(c.pending, cid)
+		c.ackMu.Unlock()
 		c.apiMu.Lock()
 		delete(c.apiPending, key)
 		delete(c.apiChunks, key)
@@ -162,6 +174,11 @@ func (c *Conn) CallAPI(method string, body []byte, timeout time.Duration) ([]byt
 			return nil, &APIError{Method: method, Code: r.code}
 		}
 		return trimZeroPadding(r.body), nil
+	case a := <-refused:
+		if a.Err {
+			return nil, &APIError{Method: method, Code: int(a.ErrCode), Message: a.ErrMessage}
+		}
+		return nil, nil
 	case <-time.After(timeout):
 		return nil, fmt.Errorf("%s: %w", method, ErrNoAck)
 	}

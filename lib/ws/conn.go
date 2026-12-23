@@ -279,8 +279,7 @@ func (c *Conn) SendContentAck(channelID, clanID string, mode int32, isPublic boo
 // UpdateContent edits a message this bot sent into a pre-built content blob
 // and waits up to timeout for the server to confirm.
 func (c *Conn) UpdateContent(channelID, clanID, messageID string, mode int32, isPublic bool, content string, timeout time.Duration) error {
-	_, err := c.request(BuildUpdateEnvelopeContent(channelID, clanID, messageID, mode, isPublic, content), timeout)
-	return err
+	return c.update(updateBody(channelID, clanID, messageID, mode, isPublic, content, SendOpts{}), timeout)
 }
 
 // UpdateText replaces the content of a message this bot sent, and waits up to
@@ -291,7 +290,17 @@ func (c *Conn) UpdateText(channelID, clanID, messageID string, mode int32, isPub
 
 // UpdateTextOpts is UpdateText with custom emoji and attachments (SendOpts).
 func (c *Conn) UpdateTextOpts(channelID, clanID, messageID string, mode int32, isPublic bool, text string, opts SendOpts, timeout time.Duration) error {
-	_, err := c.request(BuildUpdateEnvelopeOpts(channelID, clanID, messageID, mode, isPublic, text, opts), timeout)
+	return c.update(updateBody(channelID, clanID, messageID, mode, isPublic, BuildContentWith(text, opts.Emojis), opts), timeout)
+}
+
+// update edits a message with the UpdateChannelMessage call: Mezon no longer
+// applies an edit sent as a channel_message_update event, it only echoes it.
+func (c *Conn) update(body []byte, timeout time.Duration) error {
+	_, err := c.CallAPI("UpdateChannelMessage", body, timeout)
+	var refused *APIError
+	if errors.As(err, &refused) {
+		return fmt.Errorf("%w: code=%d message=%q", ErrRejected, refused.Code, refused.Message)
+	}
 	return err
 }
 
