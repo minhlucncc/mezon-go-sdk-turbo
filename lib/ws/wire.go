@@ -177,6 +177,25 @@ func BuildClanJoinEnvelope(clanID string) []byte {
 	return appendMessageField(nil, envClanJoin, inner)
 }
 
+// BuildDMSpaceJoinEnvelope assembles the ClanJoin for the DM space: clan "0"
+// (omitted on the wire, the proto3 default) with is_last_field (field 2) set.
+// mezon-js sends exactly this, after every real clan, as the last join of a
+// login (MezonClientCore.handleClientLogin → SocketManager.joinDmClanChat:
+// joinClanChat("0", true)).
+func BuildDMSpaceJoinEnvelope() []byte {
+	inner := appendVarintField(nil, 2, 1)
+	return appendMessageField(nil, envClanJoin, inner)
+}
+
+// BuildDMChannelJoinEnvelope assembles ChannelJoin for one DM channel: clan 0
+// (omitted), the channel, channel_type CHANNEL_TYPE_DM (3), not public.
+func BuildDMChannelJoinEnvelope(channelID string) []byte {
+	return BuildChannelJoinTypedEnvelope("0", channelID, ChannelTypeDM, false)
+}
+
+// ChannelTypeDM is CHANNEL_TYPE_DM.
+const ChannelTypeDM = 3
+
 // BuildTypingEnvelope assembles a MessageTypingEvent envelope.
 // Live: 1 clan_id i64, 2 channel_id i64, 3 sender_id i64, 4 mode i32,
 // 5 is_public bool, 6 sender_username str, 7 sender_display_name str.

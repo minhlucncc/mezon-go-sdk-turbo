@@ -70,6 +70,11 @@ type fakeMezon struct {
 	channelCalls      int
 	// channelJoins records every ChannelJoin frame as "clan/channel/public".
 	channelJoins []string
+	// joinLog records every ClanJoin in order as "<clan>" or "<clan>+last"
+	// (is_last_field set); typedJoins records ChannelJoins of a type other
+	// than text as "clan/channel/type/public".
+	joinLog    []string
+	typedJoins []string
 
 	// staleSessions models live Mezon (c0235): each exchange issues a new
 	// session that lists only the clans the bot had at that moment.
@@ -229,6 +234,17 @@ func (f *fakeMezon) handleWS(w http.ResponseWriter, r *http.Request) {
 			if id, ok := parseClanJoin(data); ok {
 				f.mu.Lock()
 				f.joins = append(f.joins, id)
+				entry := fmt.Sprint(id)
+				if clanJoinIsLast(data) {
+					entry += "+last"
+				}
+				f.joinLog = append(f.joinLog, entry)
+				f.mu.Unlock()
+				continue
+			}
+			if j, ok := parseTypedChannelJoin(data); ok {
+				f.mu.Lock()
+				f.typedJoins = append(f.typedJoins, j)
 				f.mu.Unlock()
 				continue
 			}
@@ -313,15 +329,67 @@ func parseClanJoin(b []byte) (uint64, bool) {
 	if n2 < 0 {
 		return 0, false
 	}
-	if len(inner) == 0 {
-		return 0, true // clan "0" (DM space) — zero omitted in proto3
+	var clan uint64
+	for len(inner) > 0 {
+		fn, ft, fn2 := protowire.ConsumeTag(inner)
+		if fn2 < 0 || ft != protowire.VarintType { // int64 clan_id — the live contract
+			return 0, false
+		}
+		v, vn := protowire.ConsumeVarint(inner[fn2:])
+		if vn < 0 || (fn != 1 && fn != 2) {
+			return 0, false
+		}
+		if fn == 1 {
+			clan = v
+		}
+		inner = inner[fn2+vn:]
 	}
-	fn, ft, fn2 := protowire.ConsumeTag(inner)
-	if fn2 < 0 || fn != 1 || ft != protowire.VarintType { // int64 clan_id — the live contract
-		return 0, false
+	return clan, true // clan "0" (DM space) has clan_id omitted, as proto3 does
+}
+
+// clanJoinIsLast reports ClanJoin.is_last_field (2, bool).
+func clanJoinIsLast(b []byte) bool {
+	_, _, n := protowire.ConsumeTag(b)
+	inner, _ := protowire.ConsumeBytes(b[n:])
+	last := false
+	for len(inner) > 0 {
+		fn, _, fn2 := protowire.ConsumeTag(inner)
+		v, vn := protowire.ConsumeVarint(inner[fn2:])
+		if fn2 < 0 || vn < 0 {
+			return false
+		}
+		if fn == 2 {
+			last = v != 0
+		}
+		inner = inner[fn2+vn:]
 	}
-	v, _ := protowire.ConsumeVarint(inner[fn2:])
-	return v, true
+	return last
+}
+
+// parseTypedChannelJoin reads a ChannelJoin whose channel_type is not text (1)
+// as "clan/channel/type/public".
+func parseTypedChannelJoin(b []byte) (string, bool) {
+	num, typ, n := protowire.ConsumeTag(b)
+	if n < 0 || num != 4 || typ != protowire.BytesType {
+		return "", false
+	}
+	inner, _ := protowire.ConsumeBytes(b[n:])
+	var f [5]uint64
+	for len(inner) > 0 {
+		fn, _, fn2 := protowire.ConsumeTag(inner)
+		v, vn := protowire.ConsumeVarint(inner[fn2:])
+		if fn2 < 0 || vn < 0 {
+			return "", false
+		}
+		if fn >= 1 && fn <= 4 {
+			f[fn] = v
+		}
+		inner = inner[fn2+vn:]
+	}
+	if f[3] == 1 {
+		return "", false
+	}
+	return fmt.Sprintf("%d/%d/%d/%v", f[1], f[2], f[3], f[4] != 0), true
 }
 
 func isSendEnvelope(b []byte) bool {

@@ -763,6 +763,10 @@ func (e *Engine) OpenHot(bot types.BotRef) {
 			OnReaction: onReaction,
 			OnButton:   onButton,
 			OnTopic:    onTopic,
+			OnChannelAdded: func(a ws.ChannelAdded) {
+				log.Printf("joined a channel the bot was added to (bot=%s key=%s clan=%s channel=%s type=%d)",
+					bot.BotUserID, bot.KeyID, a.ClanID, a.ChannelID, a.ChannelType)
+			},
 		}, onClose)
 		if err != nil {
 			// Loud on purpose: a bad token or unreachable WS host otherwise
