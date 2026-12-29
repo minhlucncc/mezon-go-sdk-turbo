@@ -60,6 +60,9 @@ type SendOpts struct {
 	// Emojis maps EmojiKey(shortname) → clan emoji id; each ":shortname:" in
 	// the text that is one of them is sent as a custom emoji ("ej").
 	Emojis map[string]string
+	// TopicID posts into a topic: the discussion under one message of the
+	// channel. Empty posts to the channel itself.
+	TopicID string
 }
 
 // id encodes a decimal snowflake as the varint the live schema expects.
@@ -142,6 +145,7 @@ func sendMessage(channelID, clanID string, mode int32, isPublic bool, content st
 	if isPublic {
 		msg = appendVarintField(msg, 11, 1)
 	}
+	msg = appendVarintField(msg, 13, id(opts.TopicID))
 	return msg
 }
 
@@ -172,6 +176,25 @@ func BuildClanJoinEnvelope(clanID string) []byte {
 	inner := appendVarintField(nil, 1, id(clanID))
 	return appendMessageField(nil, envClanJoin, inner)
 }
+
+// BuildDMSpaceJoinEnvelope assembles the ClanJoin for the DM space: clan "0"
+// (omitted on the wire, the proto3 default) with is_last_field (field 2) set.
+// mezon-js sends exactly this, after every real clan, as the last join of a
+// login (MezonClientCore.handleClientLogin → SocketManager.joinDmClanChat:
+// joinClanChat("0", true)).
+func BuildDMSpaceJoinEnvelope() []byte {
+	inner := appendVarintField(nil, 2, 1)
+	return appendMessageField(nil, envClanJoin, inner)
+}
+
+// BuildDMChannelJoinEnvelope assembles ChannelJoin for one DM channel: clan 0
+// (omitted), the channel, channel_type CHANNEL_TYPE_DM (3), not public.
+func BuildDMChannelJoinEnvelope(channelID string) []byte {
+	return BuildChannelJoinTypedEnvelope("0", channelID, ChannelTypeDM, false)
+}
+
+// ChannelTypeDM is CHANNEL_TYPE_DM.
+const ChannelTypeDM = 3
 
 // BuildTypingEnvelope assembles a MessageTypingEvent envelope.
 // Live: 1 clan_id i64, 2 channel_id i64, 3 sender_id i64, 4 mode i32,

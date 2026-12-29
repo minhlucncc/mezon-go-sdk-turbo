@@ -76,7 +76,7 @@ func (p *Poller) PollOnce(ctx context.Context, bot types.BotRef, token string) (
 			if m.SenderID == bot.BotUserID {
 				continue
 			}
-			seen, err := p.store.Seen(ctx, bot.KeyID, m.MessageID)
+			seen, err := p.store.Seen(ctx, bot.KeyID, m.Key())
 			if err != nil {
 				return found, err
 			}

@@ -50,10 +50,14 @@ type Conn struct {
 	onReaction func(types.Reaction)
 	// onButton receives button clicks on the bot's messages (nil: skipped).
 	onButton func(types.ButtonClick)
-	onClose  func()
-	writeMu  sync.Mutex
-	closed   atomic.Bool
-	pingCid  atomic.Uint64 // request ids: keepalives and acknowledged sends share one sequence
+	// onTopic receives topics being opened under a message (nil: skipped).
+	onTopic func(types.TopicOpened)
+	// onChannelAdded receives channels the bot was added to (nil: skipped).
+	onChannelAdded func(ChannelAdded)
+	onClose        func()
+	writeMu        sync.Mutex
+	closed         atomic.Bool
+	pingCid        atomic.Uint64 // request ids: keepalives and acknowledged sends share one sequence
 
 	ackMu   sync.Mutex
 	pending map[uint64]chan Ack // cid'd requests waiting for the server's reply
@@ -91,6 +95,11 @@ type Handlers struct {
 	OnReaction func(types.Reaction)
 	// OnButton (c0242) receives clicks on buttons of the bot's messages.
 	OnButton func(types.ButtonClick)
+	// OnTopic receives a topic being opened under a message.
+	OnTopic func(types.TopicOpened)
+	// OnChannelAdded receives a channel the bot was added to (a DM opened with
+	// it, a private channel), after the socket has joined it.
+	OnChannelAdded func(ChannelAdded)
 }
 
 // DialWithEvents is Dial with every inbound event the socket can deliver.
@@ -105,11 +114,9 @@ func DialWithEvents(host string, ssl bool, token, botUserID string, clanIDs []st
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{ws: raw, botUserID: botUserID, onMessage: h.OnMessage, onReaction: h.OnReaction, onButton: h.OnButton, onClose: onClose,
-		joined: make(map[string]bool, len(clanIDs))}
-	for _, id := range clanIDs {
-		_ = c.JoinClan(id)
-	}
+	c := &Conn{ws: raw, botUserID: botUserID, onMessage: h.OnMessage, onReaction: h.OnReaction, onButton: h.OnButton, onTopic: h.OnTopic, onClose: onClose,
+		joined: make(map[string]bool, len(clanIDs)), onChannelAdded: h.OnChannelAdded}
+	c.joinAll(clanIDs)
 	go c.readLoop()
 	return c, nil
 }
@@ -150,6 +157,14 @@ func (c *Conn) readLoop() {
 					c.emitButton(b)
 				}
 			}
+			if c.onTopic != nil {
+				if o, ok := DecodeTopicOpened(data); ok {
+					c.emitTopic(o)
+				}
+			}
+			if a, ok := DecodeChannelAdded(data); ok && a.Includes(c.botUserID) {
+				c.joinAdded(a)
+			}
 			continue // ping/pong/presence/etc. — or a malformed frame
 		}
 		if msg.SenderID == c.botUserID {
@@ -169,6 +184,11 @@ func (c *Conn) emit(msg types.Message) {
 func (c *Conn) emitReaction(r types.Reaction) {
 	defer func() { _ = recover() }()
 	c.onReaction(r)
+}
+
+func (c *Conn) emitTopic(o types.TopicOpened) {
+	defer func() { _ = recover() }()
+	c.onTopic(o)
 }
 
 func (c *Conn) emitButton(b types.ButtonClick) {
@@ -199,6 +219,42 @@ func (c *Conn) JoinClan(clanID string) error {
 	}
 	c.joined[clanID] = true
 	return nil
+}
+
+// joinAll sends the dial-time joins in the order mezon-js sends them at login
+// (MezonClientCore.handleClientLogin): every real clan, then the DM space last,
+// as ClanJoin{clan 0, is_last_field: true}. A DM space join sent first and
+// without is_last_field left the socket deaf to direct messages.
+func (c *Conn) joinAll(clanIDs []string) {
+	for _, id := range clanIDs {
+		if id == "" || id == "0" {
+			continue
+		}
+		_ = c.JoinClan(id)
+	}
+	c.joinMu.Lock()
+	defer c.joinMu.Unlock()
+	if err := c.send(BuildDMSpaceJoinEnvelope()); err == nil {
+		c.joined["0"] = true
+	}
+}
+
+// joinAdded joins a channel the bot was just added to, as mezon-js does on
+// user_channel_added_event (MezonClient._onUserChannelAddedInternal): a DM a
+// user opens with the bot delivers nothing to a socket that has not joined it.
+func (c *Conn) joinAdded(a ChannelAdded) {
+	_ = c.send(BuildChannelJoinTypedEnvelope(a.ClanID, a.ChannelID, a.ChannelType, !a.Private))
+	if c.onChannelAdded != nil {
+		func() {
+			defer func() { _ = recover() }()
+			c.onChannelAdded(a)
+		}()
+	}
+}
+
+// JoinChannelTyped is JoinChannel for a channel of any type, a DM included.
+func (c *Conn) JoinChannelTyped(clanID, channelID string, channelType int32, isPublic bool) error {
+	return c.send(BuildChannelJoinTypedEnvelope(clanID, channelID, channelType, isPublic))
 }
 
 // JoinChannel subscribes the socket to one text channel (ChannelJoin). The
@@ -265,8 +321,7 @@ func (c *Conn) SendContentAck(channelID, clanID string, mode int32, isPublic boo
 // UpdateContent edits a message this bot sent into a pre-built content blob
 // and waits up to timeout for the server to confirm.
 func (c *Conn) UpdateContent(channelID, clanID, messageID string, mode int32, isPublic bool, content string, timeout time.Duration) error {
-	_, err := c.request(BuildUpdateEnvelopeContent(channelID, clanID, messageID, mode, isPublic, content), timeout)
-	return err
+	return c.update(updateBody(channelID, clanID, messageID, mode, isPublic, content, SendOpts{}), timeout)
 }
 
 // UpdateText replaces the content of a message this bot sent, and waits up to
@@ -277,7 +332,17 @@ func (c *Conn) UpdateText(channelID, clanID, messageID string, mode int32, isPub
 
 // UpdateTextOpts is UpdateText with custom emoji and attachments (SendOpts).
 func (c *Conn) UpdateTextOpts(channelID, clanID, messageID string, mode int32, isPublic bool, text string, opts SendOpts, timeout time.Duration) error {
-	_, err := c.request(BuildUpdateEnvelopeOpts(channelID, clanID, messageID, mode, isPublic, text, opts), timeout)
+	return c.update(updateBody(channelID, clanID, messageID, mode, isPublic, BuildContentWith(text, opts.Emojis), opts), timeout)
+}
+
+// update edits a message with the UpdateChannelMessage call: Mezon no longer
+// applies an edit sent as a channel_message_update event, it only echoes it.
+func (c *Conn) update(body []byte, timeout time.Duration) error {
+	_, err := c.CallAPI("UpdateChannelMessage", body, timeout)
+	var refused *APIError
+	if errors.As(err, &refused) {
+		return fmt.Errorf("%w: code=%d message=%q", ErrRejected, refused.Code, refused.Message)
+	}
 	return err
 }
 

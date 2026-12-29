@@ -123,6 +123,10 @@ func decodeChannelMessageFields(b []byte) (types.Message, error) {
 				msg.Mode = int32(v)
 			case 24:
 				msg.IsPublic = v != 0
+			case 25:
+				if v != 0 {
+					msg.TopicID = strconv.FormatUint(v, 10)
+				}
 			}
 			continue
 		}

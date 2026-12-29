@@ -96,7 +96,7 @@ func TestBuildUpdateEnvelopeLayout(t *testing.T) {
 }
 
 // fakeAcker answers every cid'd frame: sends get an ack with a message id,
-// updates get an ack or (reject=true) an error.
+// API calls (an edit is one) get an ack or (reject=true) an error.
 func fakeAcker(t *testing.T, reject bool) *httptest.Server {
 	up := websocket.Upgrader{Subprotocols: []string{"protobuf"}}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,9 +119,9 @@ func fakeAcker(t *testing.T, reject bool) *httptest.Server {
 			kind, _, _ := protowire.ConsumeTag(rest)
 			var reply []byte
 			switch {
-			case kind == 9 && reject:
+			case kind == 92 && reject:
 				reply = errorFrame(cid)
-			case kind == 8 || kind == 9:
+			case kind == 8 || kind == 92:
 				reply = ackFrame(cid, 555)
 			default:
 				continue
